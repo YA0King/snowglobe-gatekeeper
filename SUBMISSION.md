@@ -16,8 +16,8 @@ included: a poisoned doc tries to exfiltrate a key and gets flagged,
 redacted and refused.
 
 **Checklist before submitting**
-- [ ] Code link: https://github.com/YA0King/snowglobe-gatekeeper — repo creation via connector 403, needs browser/Codespace creation then push (local git ready, main branch)
-- [x] Demo video: ~/workspace/fly-hackmas/demo/snowglobe-demo.mp4 (56s, burned subtitles, Kokoro narration, real live-Sprite API responses; web UI source=mock sample files labelled, Box verified separately)
+- [x] Code link: https://github.com/YA0King/snowglobe-gatekeeper — public repo created and 12 files uploaded 2026-12-27; sync app.py/README/SUBMISSION/SHARE-POST/DEMO updates after this commit
+- [x] Demo video: ~/workspace/fly-hackmas/demo/snowglobe-demo.mp4 (59s, burned subtitles, Kokoro narration; Act 1 real Box live /api/list source=box-connector with real file ids, poisoned doc flagged/redacted, send/delete denied, /api/proof clean)
 - [ ] Demo posted: Reddit draft in SHARE-POST.md, not posted yet (owner approval)
 - [x] Runs on a Sprite: https://snowglobe-gatekeeper-canml.sprites.app public, /api/proof secret_shaped=[] holds_connector_key=false (2026-12-27)
 - [x] Uses ≥1 connector: Box connected in dashboard, `sprite-env connectors find box` = connected, real Box files meeting-notes.txt + poisoned-doc.txt listed/summarized live 2026-12-27 (injection flagged, token redacted, env proof secret_shaped=[])

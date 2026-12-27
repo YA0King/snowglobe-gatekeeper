@@ -1,8 +1,7 @@
 # Demo script — 90 seconds, three acts
 
-Record the Sprite's web UI (or terminal `python3 app.py demo`). Keep the
-mock/real label honest: if Box OAuth isn't connected yet, say "sample files
-through the same code path; the connector swap is one env var".
+Recorded 2026-12-27 (59s, burned subtitles): Act 1 is real Box live
+(`GET /api/list`, source=box-connector, real file ids).
 
 ## 0:00–0:15 Hook
 "This is my personal agent. It lives on a Fly Sprite and reads my Box files —

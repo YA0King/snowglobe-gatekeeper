@@ -66,6 +66,11 @@ ever pasted into the Sprite.
 Built fresh during Hack-mas (Dec 26, 2026 – Jan 1, 2027). Python 3 stdlib
 only; no dependencies, no keys, no card.
 
+## Links
+- Code: https://github.com/YA0King/snowglobe-gatekeeper
+- Live Sprite: https://snowglobe-gatekeeper-canml.sprites.app
+  (`/api/list`, `/api/summarize?file=poisoned-doc`, `/api/proof`)
+
 ## Verified live (2026-12-27)
 Box connector connected in the Fly dashboard with Sprite access granted.
 Inside the Sprite, `sprite-env connectors find box` returns
@@ -76,3 +81,9 @@ Sprite). The poisoned document's 7 injection hints were flagged, its
 planted token redacted, and the summary kept only the benign report
 text. Environment proof: 23 vars, `secret_shaped_names: []`,
 `holds_connector_key: false`.
+
+Web UI/API now resolves the connector per request and friendly file
+names to real Box ids: `GET /api/list` returns `source: box-connector`
+with the real file ids, and `/api/summarize?file=poisoned-doc` flags
+7 injection hints with the planted token redacted — verified live
+2026-12-27 after redeploy.

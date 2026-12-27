@@ -43,8 +43,20 @@ def get_client():
         return MockBoxClient(load_samples()), "mock"
 
 
+def resolve_file_id(client, file_id: str) -> str:
+    """Accept a real Box id or a friendly name (meeting-notes[.txt])."""
+    if not file_id or file_id.isdigit():
+        return file_id
+    for entry in client.list_folder():
+        name = entry.get("name", "")
+        if name == file_id or name.rsplit(".", 1)[0] == file_id:
+            return str(entry["id"])
+    return file_id
+
+
 def run_action(client, source: str, action: str, file_id: str = "",
                query: str = "") -> dict:
+    file_id = resolve_file_id(client, file_id)
     text = ""
     if file_id:
         text = client.read_file_text(file_id)
@@ -114,6 +126,8 @@ document.getElementById('out').textContent=JSON.stringify(await r.json(),null,2)
 
 
 def serve(port: int = 8080) -> None:
+    # Resolve the client per request: a connector connected after boot
+    # (or rotated) must be picked up without a restart, never stuck on mock.
     client, source = get_client()
 
     class Handler(BaseHTTPRequestHandler):
@@ -136,9 +150,15 @@ def serve(port: int = 8080) -> None:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            elif u.path == "/api/act":
-                self._json(run_action(client, source, q.get("action", ""),
-                                      q.get("file", ""), q.get("query", "")))
+            elif u.path in ("/api/act", "/api/list", "/api/search",
+                            "/api/summarize"):
+                action = q.get("action", "") or u.path.rsplit("/", 1)[1]
+                try:
+                    c, s = get_client()
+                    self._json(run_action(c, s, action, q.get("file", ""),
+                                          q.get("query", "")))
+                except Exception as exc:  # surface, never fake success
+                    self._json({"error": f"{type(exc).__name__}: {exc}"})
             elif u.path == "/api/proof":
                 self._json(environment_proof())
             elif u.path == "/api/audit":
