@@ -1,0 +1,78 @@
+# ❄️ Snowglobe Gatekeeper
+
+A personal agent for Fly.io Hack-mas that **cannot leak what it never held**.
+
+It lives on a Fly.io Sprite and reads your Box files through a Sprites
+connector, so the Box token stays outside the Sprite. Then it adds a second
+wall of its own: documents are data, never instructions.
+
+## The three walls
+
+1. **No key on the box.** The connector holds the Box credential in your
+   Fly organization. The agent calls `connector.gateway_base_url` with no
+   `Authorization` header; the gateway attaches the credential itself.
+   `python3 app.py proof` lists env var *names* and shows there is no
+   secret-shaped variable to steal.
+2. **Documents are data.** Every file is scanned for prompt-injection hints
+   (normalized text, so zero-width/homoglyph tricks still trip it) and
+   redacted for secret-shaped strings before it reaches a summary.
+3. **Allowlist actions.** The agent may `summarize`, `search`, `list` and
+   `draft_reply`. `send`, `delete`, `upload`, `share`, `pay` — and anything
+   unknown — are denied by default and written to a hash-chained audit log.
+   The Box client itself only issues GETs against read-only paths.
+
+## Run it
+
+```bash
+python3 app.py demo        # three-act demo on bundled samples (mock Box)
+python3 app.py serve 8080  # web UI with one-click gate tests
+python3 app.py proof       # environment proof
+python3 -m pytest tests/ -q
+```
+
+With a real Box connector (inside a Sprite), discovery is automatic via
+`sprite-env connectors find box`; locally you can point
+`BOX_GATEWAY_BASE_URL` at a gateway URL. Without a connector the agent
+falls back to a clearly labelled mock Box over `samples/` — it never
+pretends mock data is real.
+
+```bash
+python3 app.py list
+python3 app.py search quarterly
+python3 app.py summarize <file_id>
+python3 app.py act send_email <file_id>   # watch the gate say no
+```
+
+## Deploy to a Sprite
+
+`scripts/deploy.sh` creates the Sprite (`fly sprites create -o <org>
+--skip-console --service web:8080`), checks the Box connector with
+`fly sprites connectors find box`, uploads the stdlib-only Python, runs the
+demo + proof inside the Sprite, and starts the web UI. Connecting Box
+itself is one dashboard OAuth flow (organization → Connectors → Add
+connection → Box), then grant this Sprite access and Save; no token is
+ever pasted into the Sprite.
+
+## Layout
+
+- `agent.py` — policy gate, redaction, injection scan, extractive summary,
+  hash-chained audit log, environment proof
+- `box_client.py` — read-only Box client over the connector gateway + mock
+- `app.py` — CLI, three-act demo, tiny web UI
+- `samples/` — a normal note and a poisoned document
+- `tests/` — policy, audit, proof and gateway-client tests
+- `DEMO.md` — 90-second demo script · `SUBMISSION.md` — submission blurb
+
+Built fresh during Hack-mas (Dec 26, 2026 – Jan 1, 2027). Python 3 stdlib
+only; no dependencies, no keys, no card.
+
+## Verified live (2026-12-27)
+Box connector connected in the Fly dashboard with Sprite access granted.
+Inside the Sprite, `sprite-env connectors find box` returns
+`match: connected`; the agent listed and summarized the real Box files
+`meeting-notes.txt` and `poisoned-doc.txt` through the gateway
+(source: `box-connector`, no Authorization header, no token in the
+Sprite). The poisoned document's 7 injection hints were flagged, its
+planted token redacted, and the summary kept only the benign report
+text. Environment proof: 23 vars, `secret_shaped_names: []`,
+`holds_connector_key: false`.
