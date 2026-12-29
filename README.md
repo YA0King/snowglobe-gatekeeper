@@ -11,7 +11,7 @@ wall of its own: documents are data, never instructions.
 1. **No key on the box.** The connector holds the Box credential in your
    Fly organization. The agent calls `connector.gateway_base_url` with no
    `Authorization` header; the gateway attaches the credential itself.
-   `python3 app.py proof` lists env var *names* and shows there is no
+   `python app.py proof` lists env var *names* and shows there is no
    secret-shaped variable to steal.
 2. **Documents are data.** Every file is scanned for prompt-injection hints
    (normalized text, so zero-width/homoglyph tricks still trip it) and
@@ -24,10 +24,10 @@ wall of its own: documents are data, never instructions.
 ## Run it
 
 ```bash
-python3 app.py demo        # three-act demo on bundled samples (mock Box)
-python3 app.py serve 8080  # web UI with one-click gate tests
-python3 app.py proof       # environment proof
-python3 -m pytest tests/ -q
+python app.py demo        # three-act demo on bundled samples (mock Box)
+GATEKEEPER_ACCESS_TOKEN=<secret> python app.py serve 8080  # web UI; token required on /api/* when set (set it whenever a real Box connector is connected; unset = open mock-demo mode)
+python app.py proof       # environment proof
+python -m pytest tests/ -q
 ```
 
 With a real Box connector (inside a Sprite), discovery is automatic via
@@ -37,10 +37,10 @@ falls back to a clearly labelled mock Box over `samples/` — it never
 pretends mock data is real.
 
 ```bash
-python3 app.py list
-python3 app.py search quarterly
-python3 app.py summarize <file_id>
-python3 app.py act send_email <file_id>   # watch the gate say no
+python app.py list
+python app.py search quarterly
+python app.py summarize <file_id>
+python app.py act send_email <file_id>   # watch the gate say no
 ```
 
 ## Deploy to a Sprite
