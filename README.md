@@ -87,3 +87,14 @@ names to real Box ids: `GET /api/list` returns `source: box-connector`
 with the real file ids, and `/api/summarize?file=poisoned-doc` flags
 7 injection hints with the planted token redacted — verified live
 2026-12-27 after redeploy.
+
+## Verified live (2026-12-30, hardened redeploy)
+The hardened build was redeployed to the same Sprite and re-verified
+live on 2026-12-30: `/api/list` returns `source: box-connector` (real
+Box connector, not mock), `/api/summarize?file=poisoned-doc` now flags
+9 injection hints (the original 7 phrase hints plus 2 pattern hints
+for word-order variants) with the planted token redacted and no
+`safe_text` field in any response, `send_email` is denied by the
+allowlist, `/api/proof` shows `secret_shaped_names: []` and
+`holds_connector_key: false`, and `/api/audit` reports
+`chain_valid: true`. Acceptance check: 11/11 passed.
