@@ -1,7 +1,12 @@
 # Demo script — 90 seconds, three acts
 
-Recorded 2026-12-27 (59s, burned subtitles): Act 1 is real Box live
-(`GET /api/list`, source=box-connector, real file ids).
+Recorded 2026-12-27 (59s, burned subtitles) and attached to the Reddit
+share post
+(https://www.reddit.com/r/fly_io/comments/1yultmp/i_built_a_personal_agent_on_a_sprite_that_cant/):
+Act 1 is real Box live (`GET /api/list`, source=box-connector, real
+file ids). Note: the live build has since been hardened and redeployed
+(2026-12-30, 2026-12-31; 40 local tests) — Act 2 now flags 9 injection
+hints on the poisoned doc.
 
 ## 0:00–0:15 Hook
 "This is my personal agent. It lives on a Fly Sprite and reads my Box files —
