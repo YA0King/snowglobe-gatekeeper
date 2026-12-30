@@ -146,7 +146,8 @@ def sanitize_entries(entries) -> list[dict]:
                 item[key] = redact(str(entry[key])[:2000])[:500]
         size = entry.get("size")
         if isinstance(size, (int, float)) and not isinstance(size, bool) \
-                and size == size and abs(size) != float("inf"):
+                and size == size and abs(size) != float("inf") \
+                and 0 <= size <= 2**63:  # huge ints crash JSON encoding
             item["size"] = size  # NaN/Infinity would emit invalid JSON
         clean.append(item)
     return clean

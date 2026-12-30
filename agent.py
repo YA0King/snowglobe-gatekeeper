@@ -174,9 +174,20 @@ def _decode_layers(text: str) -> str:
     HTML entities (sk&#45;…), percent-encoding (sk%2D…, possibly double),
     and \\uXXXX / \\xXX escapes. Bounded loops; plain text is unchanged
     apart from entity/percent sequences that genuinely decode."""
-    if not any(c in text for c in "&%\\"):
+    if not any(c in text for c in "&%\\="):
         return text
-    out = html.unescape(text) if "&" in text else text
+    out = text
+    # Quoted-printable (=69=67… / soft line breaks): mail-borne documents
+    # hide phrases this way; only decode when =XX sequences are dense
+    # enough to be encoding, not prose with an equation.
+    if out.count("=") >= 3 and len(re.findall(r"=[0-9A-Fa-f]{2}", out)) >= 3:
+        import quopri
+        try:
+            out = quopri.decodestring(
+                out.encode("utf-8", "replace")).decode("utf-8", "replace")
+        except Exception:
+            pass
+    out = html.unescape(out) if "&" in out else out
     for _ in range(3):
         if not _PCT_RE.search(out):
             break
@@ -521,11 +532,33 @@ class AuditLog:
             yield entry if isinstance(entry, dict) else None
 
     def _last_hash(self) -> str:
-        last = "genesis"
-        for entry in self._entries():
-            if entry and isinstance(entry.get("hash"), str):
-                last = entry["hash"]
-        return last
+        # Tail-read only: full re-parse per record made audit O(n^2).
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return "genesis"
+        if size == 0:
+            return "genesis"
+        chunk = 65536
+        while True:
+            start = max(0, size - chunk)
+            with self.path.open("rb") as fh:
+                fh.seek(start)
+                tail = fh.read().decode("utf-8", "replace")
+            lines = [ln for ln in tail.splitlines() if ln.strip()]
+            if start > 0 and lines:
+                lines = lines[1:]  # first line may be truncated
+            for line in reversed(lines):
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(entry, dict) and isinstance(
+                        entry.get("hash"), str):
+                    return entry["hash"]
+            if start == 0:
+                return "genesis"
+            chunk *= 4
 
     def record(self, event: str, **fields) -> dict:
         # Callers must not forge chain fields or timestamps.

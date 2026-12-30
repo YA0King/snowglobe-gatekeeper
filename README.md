@@ -98,3 +98,15 @@ for word-order variants) with the planted token redacted and no
 allowlist, `/api/proof` shows `secret_shaped_names: []` and
 `holds_connector_key: false`, and `/api/audit` reports
 `chain_valid: true`. Acceptance check: 11/11 passed.
+
+## Verified live (2026-12-31, round-2 hardening redeploy)
+A second self-audit round (quoted-printable injection decoding,
+huge-size entry sanitization, audit-log tail handling) brought the
+suite to 40 tests, all passing locally. The hardened build was
+redeployed to the same Sprite on 2026-12-31 (service env
+`GATEKEEPER_ALLOW_OPEN=1` for the explicitly public demo) and
+re-verified live: root 200, `/api/list` source `box-connector`,
+summarize flags 9 injection hints with no `safe_text` in the
+response, `send_email` denied, `/api/proof` shows
+`secret_shaped_names: []` and `holds_connector_key: false`, and
+`/api/audit` reports `chain_valid: true`.

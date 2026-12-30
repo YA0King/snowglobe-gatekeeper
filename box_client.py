@@ -92,6 +92,8 @@ def discover_gateway(provider: str = "box") -> str:
             ["sprite-env", "connectors", "find", provider],
             capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=20, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise ConnectorNotReady("sprite-env discovery timed out") from exc
     except FileNotFoundError as exc:
         raise ConnectorNotReady(
             "sprite-env not found: run inside a Sprite, or set "
@@ -99,9 +101,9 @@ def discover_gateway(provider: str = "box") -> str:
     try:
         data = json.loads(out.stdout)
     except json.JSONDecodeError as exc:
+        # Never echo raw discovery output: it may carry sensitive text.
         raise ConnectorNotReady(
-            f"sprite-env connectors find {provider} returned no JSON: "
-            f"{out.stdout[:200]} {out.stderr[:200]}") from exc
+            f"sprite-env connectors find {provider} returned no JSON") from exc
     if not isinstance(data, dict):
         raise ConnectorNotReady(
             f"sprite-env connectors find {provider} returned "
