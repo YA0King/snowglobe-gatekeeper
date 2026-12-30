@@ -36,8 +36,10 @@ fly sprites exec -s "$SPRITE" -o "$ORG" -- python3 /home/sprite/app.py demo
 fly sprites exec -s "$SPRITE" -o "$ORG" -- python3 /home/sprite/app.py proof
 
 echo "==> Starting web UI on :8080 (service 'web')"
+# Fail-closed serve: export GATEKEEPER_ACCESS_TOKEN for a private UI, or
+# GATEKEEPER_ALLOW_OPEN=1 for an explicitly public demo, before deploying.
 fly sprites exec -s "$SPRITE" -o "$ORG" -- \
-  bash -lc 'cd /home/sprite && nohup python3 app.py serve 8080 >agent.log 2>&1 & echo started'
+  bash -lc "cd /home/sprite && GATEKEEPER_BIND=0.0.0.0 GATEKEEPER_ACCESS_TOKEN='${GATEKEEPER_ACCESS_TOKEN:-}' GATEKEEPER_ALLOW_OPEN='${GATEKEEPER_ALLOW_OPEN:-}' nohup python3 app.py serve 8080 >agent.log 2>&1 & echo started"
 
 echo "Done. If Box showed match != connected above, connect it in the"
 echo "dashboard and re-run: fly sprites connectors find box -s $SPRITE -o $ORG"
