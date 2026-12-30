@@ -34,10 +34,34 @@ class ConnectorNotReady(RuntimeError):
     """Box connector missing/restricted — carries the admin next step."""
 
 
+def decode_text_bytes(raw: bytes) -> str:
+    """Decode a document's bytes. Windows-era Chinese documents are often
+    GBK/GB18030 or UTF-16 (Notepad); decoding those as UTF-8-with-replace
+    destroyed the text and blinded the injection scanner to Chinese
+    instruction phrases. Order: BOM-marked encodings, strict UTF-8,
+    strict GB18030, then UTF-8 with replacement."""
+    for bom, enc in ((b"\xff\xfe\x00\x00", "utf-32"),
+                     (b"\x00\x00\xfe\xff", "utf-32"),
+                     (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"),
+                     (b"\xef\xbb\xbf", "utf-8-sig")):
+        if raw.startswith(bom):
+            return raw.decode(enc, errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("gb18030")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
+
+
 def _validate_gateway(url: str) -> str:
     """Only http(s) gateway URLs. Without this, a file:// base turned
     read_file_text into a local-file read, and ftp/data schemes were
     equally reachable through urllib."""
+    if any(ord(c) <= 0x20 or ord(c) == 0x7f for c in url) or "\\" in url:
+        raise ConnectorNotReady("gateway URL contains whitespace/control/backslash")
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise ConnectorNotReady(
@@ -46,6 +70,13 @@ def _validate_gateway(url: str) -> str:
     if parts.username or parts.password or parts.query or parts.fragment:
         raise ConnectorNotReady(
             "gateway URL must not carry credentials, query or fragment")
+    # Dot segments / encoded separators in the base path would let the
+    # appended allowlisted path resolve somewhere else entirely
+    # (http://gw/../admin + /2.0/…), on some servers differently than here.
+    lowered = parts.path.lower()
+    if any(seg in (".", "..") for seg in parts.path.split("/")) or \
+            any(enc in lowered for enc in ("%2e", "%2f", "%5c")):
+        raise ConnectorNotReady("gateway URL path contains dot/encoded segments")
     return url.rstrip("/")
 
 
@@ -87,17 +118,46 @@ def discover_gateway(provider: str = "box") -> str:
 
 
 class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
-    """Follow redirects only within the same scheme+host. urllib's default
-    happily follows a gateway 302 to link-local metadata or any internal
-    service, turning the read-only client into an SSRF oracle."""
+    """Follow redirects only to a path this client could have requested
+    directly: same scheme+host, under the gateway base path, matching the
+    read-only allowlist, with only the query params the client itself
+    sends. Same-host alone was not enough — a gateway 302 to
+    /admin/…, another connector's path, or /2.0/files/<id>/trash was
+    followed happily, turning the read-only client into an SSRF oracle
+    inside the gateway host."""
+
+    _QUERY_KEYS = {"fields", "limit", "query", "type"}
+    _FIELD_NAMES = {"type", "id", "name", "size", "modified_at"}
+
+    def __init__(self, base_path: str = ""):
+        super().__init__()
+        self.base_path = base_path.rstrip("/")
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         old = urllib.parse.urlsplit(req.full_url)
+        # Relative Location headers are normal gateway behaviour; resolve
+        # against the request URL first, then validate the absolute form.
+        newurl = urllib.parse.urljoin(req.full_url, newurl)
         new = urllib.parse.urlsplit(newurl)
-        if (new.scheme, new.netloc) != (old.scheme, old.netloc):
+        base = self.base_path
+        if not base:
+            # Derive the gateway prefix from the original request path.
+            m = re.search(r"(/2\.0/(?:folders/[0-9]+/items|files/[0-9]+"
+                          r"(?:/content)?|search))$", old.path)
+            base = old.path[:m.start()] if m else ""
+        suffix = new.path[len(base):] if new.path.startswith(base + "/") \
+            else ""
+        query = urllib.parse.parse_qs(new.query)
+        fields_ok = all(
+            set(v.split(",")) <= self._FIELD_NAMES
+            for v in query.get("fields", []))
+        if (new.scheme, new.netloc) != (old.scheme, old.netloc) or \
+                new.username or new.password or new.fragment or \
+                not _ALLOWED_PATH.fullmatch(suffix) or \
+                not set(query) <= self._QUERY_KEYS or not fields_ok:
             raise urllib.error.HTTPError(
                 req.full_url, code,
-                f"cross-host redirect to {new.netloc!r} refused",
+                "redirect outside the read-only allowlist refused",
                 headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -108,7 +168,8 @@ class BoxGatewayClient:
     def __init__(self, gateway_base_url: str | None = None, opener=None):
         self.base = _validate_gateway(gateway_base_url or discover_gateway())
         self._opener = opener or urllib.request.build_opener(
-            _SameHostRedirect()).open
+            _SameHostRedirect(
+                urllib.parse.urlsplit(self.base).path)).open
 
     def _get(self, path: str, params: dict | None = None) -> bytes:
         if not _ALLOWED_PATH.fullmatch(path):
@@ -131,7 +192,19 @@ class BoxGatewayClient:
 
     @staticmethod
     def _clamp_limit(limit: int) -> int:
-        return max(1, min(int(limit), 1000))
+        try:
+            return max(1, min(int(limit), 1000))
+        except (TypeError, ValueError):
+            return 50
+
+    @staticmethod
+    def _entries(data) -> list[dict]:
+        entries = data.get("entries", []) if isinstance(data, dict) else []
+        if not isinstance(entries, list):
+            return []
+        # A hostile/broken gateway returning non-dict entries used to
+        # crash name resolution; only dict entries are real entries.
+        return [e for e in entries[:1000] if isinstance(e, dict)]
 
     def list_folder(self, folder_id: str = "0", limit: int = 50) -> list[dict]:
         if not str(folder_id).isdigit() or not str(folder_id).isascii():
@@ -140,8 +213,7 @@ class BoxGatewayClient:
             f"/2.0/folders/{folder_id}/items",
             {"fields": "type,id,name,size,modified_at",
              "limit": self._clamp_limit(limit)}))
-        entries = data.get("entries", []) if isinstance(data, dict) else []
-        return entries if isinstance(entries, list) else []
+        return self._entries(data)
 
     def search(self, query: str, limit: int = 20) -> list[dict]:
         data = json.loads(self._get(
@@ -149,14 +221,13 @@ class BoxGatewayClient:
             {"query": str(query)[:500], "type": "file",
              "fields": "type,id,name,size,modified_at",
              "limit": self._clamp_limit(limit)}))
-        entries = data.get("entries", []) if isinstance(data, dict) else []
-        return entries if isinstance(entries, list) else []
+        return self._entries(data)
 
     def read_file_text(self, file_id: str, max_bytes: int = 200_000) -> str:
         if not str(file_id).isdigit() or not str(file_id).isascii():
             raise PermissionError(f"file_id {file_id!r} is not a Box id")
         raw = self._get(f"/2.0/files/{file_id}/content")
-        return raw[:max(0, max_bytes)].decode("utf-8", errors="replace")
+        return decode_text_bytes(raw[:max(0, max_bytes)])
 
 
 class MockBoxClient:
@@ -168,9 +239,19 @@ class MockBoxClient:
     def __init__(self, files: dict[str, str]):
         self._files = files  # id -> text; name derived from first line
 
+    @staticmethod
+    def _clamp(limit, default: int) -> int:
+        try:
+            return max(0, min(int(limit), 10_000))
+        except (TypeError, ValueError):
+            return default
+
     def list_folder(self, folder_id: str = "0", limit: int = 50) -> list[dict]:
-        limit = max(0, min(int(limit), 10_000))
-        return [{"type": "file", "id": fid, "name": f"{fid}.txt",
+        limit = self._clamp(limit, 50)
+        # Ids that already carry an extension (stem-collision samples keyed
+        # by full filename) keep it; bare stems get .txt.
+        return [{"type": "file", "id": fid,
+                 "name": fid if "." in fid else f"{fid}.txt",
                  "size": len(text)} for fid, text in
                 list(self._files.items())[:limit]]
 
@@ -178,7 +259,7 @@ class MockBoxClient:
         q = str(query).casefold()
         if not q:
             return []
-        limit = max(0, min(int(limit), 10_000))
+        limit = self._clamp(limit, 20)
         return [e for e in self.list_folder(limit=10_000)
                 if q in self._files[e["id"]].casefold()][:limit]
 

@@ -25,7 +25,7 @@ wall of its own: documents are data, never instructions.
 
 ```bash
 python app.py demo        # three-act demo on bundled samples (mock Box)
-GATEKEEPER_ACCESS_TOKEN=<secret> python app.py serve 8080  # web UI; token required on /api/* when set (set it whenever a real Box connector is connected; unset = open mock-demo mode)
+GATEKEEPER_ACCESS_TOKEN=<secret> python app.py serve 8080  # web UI; binds 127.0.0.1 by default (GATEKEEPER_BIND overrides). Fail-closed: a real Box connector or a non-loopback bind refuses to serve tokenless unless GATEKEEPER_ALLOW_OPEN=1 explicitly opts into a public demo
 python app.py proof       # environment proof
 python -m pytest tests/ -q
 ```

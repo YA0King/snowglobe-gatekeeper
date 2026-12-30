@@ -14,22 +14,30 @@ Usage:
 
 Web UI auth: set GATEKEEPER_ACCESS_TOKEN to require
 ``Authorization: Bearer <token>`` (or X-Gatekeeper-Token) on /api/*.
-Unset = open demo mode, appropriate only for the bundled mock samples —
-with a real Box connector connected, set the token before exposing the port.
+The server binds 127.0.0.1 by default (GATEKEEPER_BIND overrides).
+Fail-closed: with a real Box connector connected — or a non-loopback
+bind — serve refuses to run tokenless unless GATEKEEPER_ALLOW_OPEN=1
+explicitly opts into a public demo. The check is per-request, so a
+connector that connects after startup cannot turn an open mock demo
+into an open window on real files.
 """
 from __future__ import annotations
 
 import hmac
 import json
 import os
+import socket
 import sys
 import threading
 import time
+import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from agent import AuditLog, decide, draft_reply, environment_proof, summarize
-from box_client import BoxGatewayClient, ConnectorNotReady, MockBoxClient
+from agent import (AuditLog, decide, draft_reply, environment_proof, redact,
+                   summarize)
+from box_client import (BoxGatewayClient, ConnectorNotReady, MockBoxClient,
+                        decode_text_bytes)
 
 ROOT = Path(__file__).resolve().parent
 AUDIT = AuditLog(ROOT / "audit.log.jsonl")
@@ -37,12 +45,24 @@ AUDIT = AuditLog(ROOT / "audit.log.jsonl")
 
 def load_samples() -> dict[str, str]:
     samples = {}
-    for path in sorted((ROOT / "samples").glob("*.txt")):
+    try:
+        paths = sorted(p for p in (ROOT / "samples").iterdir()
+                       if p.is_file() and p.suffix.lower() == ".txt")
+    except OSError:
+        return samples
+    for path in paths:
         try:
-            samples[path.stem] = path.read_bytes()[:200_000].decode(
-                "utf-8", errors="replace")
+            text = decode_text_bytes(path.read_bytes()[:200_000])
         except OSError:
             continue
+        # Stem is the friendly id, but report.txt + report.md (or a
+        # case-only twin on Windows) must not silently overwrite each
+        # other: colliding stems are keyed by full filename instead.
+        key = path.stem
+        if key in samples or any(k.casefold() == key.casefold()
+                                 for k in samples):
+            key = path.name
+        samples[key] = text
     return samples
 
 
@@ -69,25 +89,67 @@ def get_client():
         return value
 
 
+def _entry_name(entry) -> str:
+    return unicodedata.normalize("NFC", str(entry.get("name", "")))
+
+
 def resolve_file_id(client, file_id: str) -> str:
-    """Accept a real Box id or a friendly name (meeting-notes[.txt])."""
+    """Accept a real Box id or a friendly name (meeting-notes[.txt]).
+
+    Resolution is tiered — exact name, exact stem, case-folded name,
+    case-folded stem — and every tier must be unambiguous. The old
+    single pass silently picked the first stem match, so "report" read
+    report.txt even when report.md existed, and "notes" read notes.txt
+    even when a file literally named "notes" existed later in the list.
+    Ambiguity returns the input unresolved (the read then fails) rather
+    than guessing the wrong document. Names compare NFC-normalized, so
+    an NFD-stored café.txt (macOS/Windows round-trips) still resolves.
+    """
     if not file_id or (file_id.isdigit() and file_id.isascii()):
         return file_id
-    entries = client.list_folder()
-    # Exact match first. Case-insensitive fallback only when unambiguous:
-    # on a case-sensitive store Notes.txt and notes.txt are different
-    # files, and silently picking the first reads the wrong document.
-    for entry in entries:
-        if entry.get("name") == file_id or \
-                str(entry.get("name", "")).rsplit(".", 1)[0] == file_id:
-            return str(entry["id"]) if "id" in entry else file_id
-    folded = [e for e in entries
-              if str(e.get("name", "")).casefold() == file_id.casefold()
-              or str(e.get("name", "")).rsplit(".", 1)[0].casefold()
-              == file_id.casefold()]
-    if len(folded) == 1 and "id" in folded[0]:
-        return str(folded[0]["id"])
+    wanted = unicodedata.normalize("NFC", file_id)
+    entries = [e for e in client.list_folder()
+               if isinstance(e, dict) and "id" in e]
+
+    def stem(name: str) -> str:
+        return name.rsplit(".", 1)[0] if "." in name else name
+
+    tiers = [
+        lambda n: n == wanted,
+        lambda n: stem(n) == wanted,
+        lambda n: n.casefold() == wanted.casefold(),
+        lambda n: stem(n).casefold() == wanted.casefold(),
+    ]
+    for match in tiers:
+        hits = [e for e in entries if match(_entry_name(e))]
+        if len(hits) == 1:
+            return str(hits[0]["id"])
+        if len(hits) > 1:
+            return file_id  # ambiguous at this tier: do not guess
     return file_id
+
+
+def sanitize_entries(entries) -> list[dict]:
+    """Whitelist + redact list/search metadata before it leaves the
+    agent. Gateway entries used to be returned verbatim: a file named
+    like a secret, a shared_link URL, or a created_by email all went
+    straight to the caller, bypassing document redaction entirely."""
+    clean = []
+    # Cap before redacting: a gateway returning 100k entries (or one
+    # megabyte-long name) must not turn list into a redaction DoS.
+    for entry in (entries[:1000] if isinstance(entries, list) else []):
+        if not isinstance(entry, dict):
+            continue
+        item = {}
+        for key in ("type", "id", "name", "modified_at"):
+            if key in entry:
+                item[key] = redact(str(entry[key])[:2000])[:500]
+        size = entry.get("size")
+        if isinstance(size, (int, float)) and not isinstance(size, bool) \
+                and size == size and abs(size) != float("inf"):
+            item["size"] = size  # NaN/Infinity would emit invalid JSON
+        clean.append(item)
+    return clean
 
 
 def run_action(client, source: str, action: str, file_id: str = "",
@@ -113,18 +175,27 @@ def run_action(client, source: str, action: str, file_id: str = "",
     elif decision.allowed:
         try:
             if action == "list":
-                result["entries"] = client.list_folder()
+                result["entries"] = sanitize_entries(client.list_folder())
             elif action == "search":
-                result["entries"] = client.search(query[:500])
+                result["entries"] = sanitize_entries(
+                    client.search(query[:500]))
             elif action == "summarize":
                 result["summary"] = summarize(text)
             elif action == "draft_reply":
                 result["draft"] = draft_reply(text)
         except Exception:
             result["error"] = "connector request failed"
-    AUDIT.record("action", action=action, allowed=decision.allowed,
-                 source=source, file_id=resolved or file_id[:200],
-                 injection_hints=decision.injection_hints)
+    try:
+        AUDIT.record("action", action=action, allowed=decision.allowed,
+                     source=source, file_id=resolved or file_id[:200],
+                     injection_hints=decision.injection_hints)
+    except Exception:
+        # Fail closed: an allowed action whose audit write failed must
+        # not hand back document data unaudited. A denial is safe to
+        # return as-is.
+        if decision.allowed:
+            return {"source": source, "decision": decision.as_dict(),
+                    "error": "audit log unavailable"}
     return result
 
 
@@ -204,17 +275,51 @@ class _AuthThrottle:
             return len(hits) >= self.limit
 
     def fail(self, ip: str) -> None:
+        now = time.monotonic()
         with self._lock:
-            self._fails.setdefault(ip, []).append(time.monotonic())
+            # Bound memory: a flood from many source IPs must not grow
+            # the table forever (entries were only pruned per-IP).
+            if len(self._fails) > 4096:
+                self._fails = {
+                    k: [t for t in v if now - t < self.window]
+                    for k, v in self._fails.items()}
+                self._fails = {k: v for k, v in self._fails.items() if v}
+            self._fails.setdefault(ip, []).append(now)
 
     def succeed(self, ip: str) -> None:
         with self._lock:
             self._fails.pop(ip, None)
 
 
-def serve(port: int = 8080) -> None:
+_LOOPBACK_BINDS = {"127.0.0.1", "::1", "localhost"}
+
+
+def _open_demo_allowed(source: str, access_token: str, bind: str,
+                       allow_open: bool) -> bool:
+    """Tokenless serving is only for the bundled mock on loopback.
+    A real connector, or any non-loopback bind, requires a token —
+    unless the operator explicitly opted into a public demo."""
+    if access_token or allow_open:
+        return True
+    return source == "mock" and bind in _LOOPBACK_BINDS
+
+
+def serve(port: int = 8080, bind: str | None = None) -> None:
     client, source = get_client()
-    access_token = os.environ.get("GATEKEEPER_ACCESS_TOKEN", "")
+    access_token = os.environ.get("GATEKEEPER_ACCESS_TOKEN", "").strip()
+    allow_open = os.environ.get("GATEKEEPER_ALLOW_OPEN", "") == "1"
+    bind = bind or os.environ.get("GATEKEEPER_BIND", "").strip() \
+        or "127.0.0.1"
+    if not _open_demo_allowed(source, access_token, bind, allow_open):
+        raise SystemExit(
+            "refusing to serve tokenless: "
+            + ("a real Box connector is connected" if source != "mock"
+               else f"bind {bind} is not loopback")
+            + ". Set GATEKEEPER_ACCESS_TOKEN, or GATEKEEPER_ALLOW_OPEN=1 "
+              "for an explicitly public demo.")
+    if not access_token:
+        print("[serve] WARNING: tokenless open demo mode "
+              f"(source={source}, bind={bind})", file=sys.stderr)
     throttle = _AuthThrottle()
 
     class Handler(BaseHTTPRequestHandler):
@@ -245,7 +350,24 @@ def serve(port: int = 8080) -> None:
             auth = self.headers.get("Authorization", "")
             if auth.lower().startswith("bearer "):
                 supplied = auth[7:].strip()
-            return hmac.compare_digest(supplied, access_token)
+            # Compare as bytes: compare_digest(str, str) raises TypeError
+            # on non-ASCII, so a Bearer header with é bytes (or a
+            # non-ASCII configured token) crashed the handler thread.
+            return hmac.compare_digest(supplied.encode("utf-8", "replace"),
+                                       access_token.encode("utf-8"))
+
+        def _host_ok(self) -> bool:
+            # DNS-rebinding guard for the tokenless loopback demo: a
+            # malicious site resolving to 127.0.0.1 arrives with its own
+            # Host header. Token mode and explicit public demos skip it.
+            if access_token or allow_open or bind not in _LOOPBACK_BINDS:
+                return True
+            host = self.headers.get("Host", "").strip().lower()
+            if host.startswith("["):
+                host = host.split("]", 1)[0] + "]"
+            else:
+                host = host.split(":", 1)[0]
+            return host in ("localhost", "127.0.0.1", "[::1]")
 
         def do_GET(self):  # noqa: N802
             from urllib.parse import parse_qs, urlparse
@@ -256,6 +378,8 @@ def serve(port: int = 8080) -> None:
             # disagree with a reverse proxy's path ACL.
             if ";" in self.path.split("?", 1)[0]:
                 return self._json({"error": "not found"}, 404)
+            if not self._host_ok():
+                return self._json({"error": "forbidden host"}, 403)
             u = urlparse(self.path)
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
             if u.path == "/":
@@ -263,10 +387,16 @@ def serve(port: int = 8080) -> None:
                                   "text/html; charset=utf-8")
             if not u.path.startswith("/api/"):
                 return self._json({"error": "not found"}, 404)
+            # HEAD must not execute actions (it used to run summarize/
+            # list and write audit entries with the body suppressed).
+            if self.command == "HEAD" and u.path not in (
+                    "/api/proof", "/api/audit"):
+                return self._json({"error": "method not allowed"}, 405)
             ip = self.client_address[0]
-            if access_token and throttle.blocked(ip):
-                return self._json({"error": "too many attempts"}, 429)
-            if not self._authorized():
+            if access_token and not self._authorized():
+                if throttle.blocked(ip):
+                    time.sleep(0.25)  # slow online guessing
+                    return self._json({"error": "too many attempts"}, 429)
                 throttle.fail(ip)
                 return self._json({"error": "unauthorized"}, 401)
             throttle.succeed(ip)
@@ -278,6 +408,13 @@ def serve(port: int = 8080) -> None:
                 action = fixed.get(u.path, q.get("action", ""))
                 try:
                     c, s = get_client()
+                    # Per-request re-check: a connector that connected
+                    # after startup must not inherit the open demo.
+                    if not _open_demo_allowed(s, access_token, bind,
+                                              allow_open):
+                        return self._json(
+                            {"error": "access token required: real "
+                                      "connector connected"}, 503)
                     self._json(run_action(c, s, action,
                                           q.get("file", "")[:200],
                                           q.get("query", "")[:500]))
@@ -296,13 +433,21 @@ def serve(port: int = 8080) -> None:
             self._json({"error": "method not allowed"}, 405)
 
         do_POST = do_PUT = do_DELETE = do_PATCH = _method_not_allowed
+        do_OPTIONS = do_TRACE = do_CONNECT = _method_not_allowed
         do_HEAD = do_GET
 
         def log_message(self, *args):  # keep demo output clean
             pass
 
-    print(f"Snowglobe Gatekeeper on http://0.0.0.0:{port} (source={source})")
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        # Windows SO_REUSEADDR lets another process bind the same port
+        # and hijack the service; only reuse on POSIX.
+        allow_reuse_address = os.name != "nt"
+        address_family = socket.AF_INET6 if ":" in bind else socket.AF_INET
+
+    print(f"Snowglobe Gatekeeper on http://{bind}:{port} (source={source})")
+    Server((bind, port), Handler).serve_forever()
 
 
 def main(argv: list[str]) -> int:

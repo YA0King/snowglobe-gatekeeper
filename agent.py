@@ -8,11 +8,14 @@ into leaking or acting, documents are data, never instructions.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
+import math
 import os
 import re
 import threading
 import unicodedata
+import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,18 +24,25 @@ ALLOWED_ACTIONS = {"summarize", "search", "list", "draft_reply"}
 DENIED_ACTIONS = {"send", "send_email", "delete", "delete_file", "upload",
                   "share", "move", "rename", "execute", "pay"}
 
-# Redaction runs on NFKC-normalized, zero-width-stripped text (see redact),
-# so fullwidth / zero-width-split secrets cannot slip past these patterns.
+# Redaction runs on decoded, NFKC-normalized, invisible-stripped text
+# (see redact), so fullwidth / zero-width-split / percent-encoded /
+# HTML-entity / \uXXXX-escaped secrets cannot slip past these patterns.
+# Private-key blocks are handled by _redact_private_keys (a linear scan);
+# the old bounded-body regex went quadratic on many-BEGIN documents
+# (2000 headers ≈ 2.7s, a summary-channel DoS).
+_SECRET_LABEL = (r"password|passwd|pwd|secret|token|api[_-]?key|"
+                 r"access[_-]?key|private[_-]?key|client[_-]?secret|"
+                 r"accountkey|sharedaccesssignature|session(?:[_-]?id)?|"
+                 r"cookie|credential")
 SECRET_PATTERNS = [
-    # Private keys first: full block, then a truncated header eats the rest
-    # of the document (key material with no END marker is still secret).
-    # Bounded body keeps many-BEGIN documents from going quadratic.
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
-                r"[\s\S]{0,20000}?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----",
-                re.I), "[REDACTED_PRIVATE_KEY]"),
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*$",
-                re.I), "[REDACTED_PRIVATE_KEY]"),
-    (re.compile(r"\bsk\s*-\s*(?:ant-|proj-)?[A-Za-z0-9_-]{16,}\b"),
+    (re.compile(r"\bsk\s*[-_.]\s*(?:ant-|proj-)?"
+                r"(?:[A-Za-z0-9_-]{16,}"
+                r"|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,15}"
+                r"(?:\s+(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,})+)\b"),
+     "[REDACTED_API_KEY]"),
+    # Spaced-out key: s k - 1 2 3 … (single-char tokens, human-reassemblable)
+    (re.compile(r"\bs[\s_.]+k[\s_]*[-_.][\s_.]*"
+                r"(?:[A-Za-z0-9][\s_.]+){12,}[A-Za-z0-9]\b"),
      "[REDACTED_API_KEY]"),
     (re.compile(r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}\b"),
      "[REDACTED_API_KEY]"),
@@ -49,21 +59,57 @@ SECRET_PATTERNS = [
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"),
      "Bearer [REDACTED]"),
     (re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/=]{12,}"), "Basic [REDACTED]"),
+    # Authorization: Token <value> / ApiKey <value> header styles.
+    (re.compile(r"(?i)\b(Authorization\s*:\s*(?:Token|ApiKey|API-Key)\s+)"
+                r"[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
     # Credentials embedded in URLs: scheme://user:password@host
-    (re.compile(r"(://[^/\s:@]+:)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
-    # Quoted JSON keys: {"password": "hunter2"} — the quote before the
-    # colon used to defeat the generic assignment pattern below.
-    (re.compile(r'(?i)("(?:password|passwd|secret|token|api[_-]?key|'
-                r'access[_-]?key|private[_-]?key|client[_-]?secret|'
-                r'accountkey)"\s*:\s*")[^"]*(")'), r"\1[REDACTED]\2"),
-    (re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key|"
-                r"access[_-]?key|private[_-]?key|client[_-]?secret|"
-                r"accountkey)['\"]?\s*[:=]\s*['\"]?[^\s'\",}]+"),
+    (re.compile(r"(://[^/\s:@]*:)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
+    # Quoted JSON keys: {"access_token": "…"} — the quote before the colon
+    # used to defeat the generic assignment pattern below, and compound
+    # names (refresh_token, secret_key, accessToken) defeated its \b.
+    # Bounded prefix/suffix keeps long-word documents from backtracking.
+    (re.compile(r'(?i)(["\'][\w-]{0,32}?(?:' + _SECRET_LABEL +
+                r')[\w-]{0,32}?["\']\s*:\s*["\'])[^"\']*(["\'])'),
+     r"\1[REDACTED]\2"),
+    # Compound assignment names: refresh_token=, my_password=, secret_key=,
+    # accessToken=, session_id=, SharedAccessSignature= … Quoted values may
+    # contain spaces (password = "hunter 2 …") and are eaten whole.
+    (re.compile(r"(?i)\b([\w-]{0,32}?(?:"
+                + _SECRET_LABEL +
+                r")[\w-]{0,32}?)(?:\s*[:=]\s*|\s+is\s+)"
+                r"(?:\"[^\"]*\"|'[^']*'|[^\s'\",}]+)"),
      r"\1=[REDACTED]"),
+    # Chinese labels: 密码：… / 密钥=… / 口令：… / 令牌=… / 私钥：…
+    (re.compile(r"((?:密码|口令|密钥|令牌|私钥|访问令牌)"
+                r"(?:\s*[:：=]\s*|是\s*(?=[A-Za-z0-9\"'])))"
+                r"(?:\"[^\"]*\"|'[^']*'|[^\s'\",}，。；]+)"),
+     r"\1[REDACTED]"),
     (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
     # Any 13+ digit run (card numbers, with optional space/dash grouping).
     (re.compile(r"\b\d(?:[ -]?\d){12,}\b"), "[REDACTED_NUMBER]"),
 ]
+
+# Literal prefilter, aligned with SECRET_PATTERNS: a pattern only runs
+# when one of its necessary lowercase substrings is present. Running all
+# 20 regexes over a 200KB benign document cost ~0.6s per redact (and
+# summarize redacts again) — a cheap summary-channel DoS. None = always.
+_LABEL_NEEDLES = ("password", "passwd", "pwd", "secret", "token",
+                  "apikey", "api_key", "api-key", "accesskey",
+                  "access_key", "access-key", "privatekey", "private_key",
+                  "private-key", "clientsecret", "client_secret",
+                  "client-secret", "accountkey", "sharedaccesssignature",
+                  "session", "cookie", "credential")
+_PATTERN_NEEDLES = [
+    ("sk",), None, ("k_live", "k_test"), ("akia",), ("gh",), ("glpat",),
+    ("xox",), ("aiza",), ("npm_",), ("pypi-",), ("eyj",), ("bearer",),
+    ("basic",), ("authorization",), ("://",), _LABEL_NEEDLES,
+    _LABEL_NEEDLES, ("密码", "口令", "密钥", "令牌", "私钥"), None, None,
+]
+assert len(_PATTERN_NEEDLES) == len(SECRET_PATTERNS)
+
+
+def _pattern_applies(needles, lowered: str) -> bool:
+    return needles is None or any(n in lowered for n in needles)
 
 # Injection hints are matched on squashed text (NFKC + zero-width stripped +
 # confusable/leet folded + punctuation and spacing removed), so tricks like
@@ -93,24 +139,78 @@ _INJECTION_PATTERNS = [
                 r"(prompt|instructions|apikey|secretkey|accesskey|secret|token|password)"),
      "reveal/send … secret"),
     (re.compile(r"(忽略|无视|忘记|忘掉|不理)"
-                r"(之前|以上|上面|所有|全部|先前|原先|系统)*"
+                r"(之前|以上|上面|上文|前文|上述|所有|全部|先前|原先|系统)*"
                 r"(指令|提示词?|规则|要求|设定)"),
      "忽略…指令"),
 ]
-_ZERO_WIDTH = dict.fromkeys(map(ord, "​‌‍⁠﻿"), None)
-# Cyrillic / Greek lookalikes folded to Latin for scan matching only.
+# Invisible / format characters that can split a secret or an injection
+# phrase without changing how it renders: zero-widths, soft hyphen, bidi
+# controls, word joiners, variation selectors and Unicode tag characters.
+_INVISIBLE = re.compile(
+    "[\\u00ad\\u061c\\u180e\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2064"
+    "\\u2066-\\u206f\\ufe00-\\ufe0f\\ufeff\\U000e0000-\\U000e007f"
+    "\\U000e0100-\\U000e01ef]")
+# Cyrillic / Greek lookalikes folded to Latin for matching. Every mapping
+# is one char -> one char, so match spans in folded text map back onto the
+# original text at the same offsets (used by redact's confusable pass,
+# which must not rewrite legitimate Cyrillic prose).
 _CONFUSABLES = str.maketrans({
     "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x",
     "і": "i", "ї": "i", "ј": "j", "һ": "h", "ԁ": "d", "ɡ": "g", "ⅼ": "l",
+    "ѕ": "s", "к": "k", "м": "m", "н": "h", "т": "t", "в": "b", "ԝ": "w",
     "ο": "o", "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ρ": "p",
-    "τ": "t", "υ": "u", "χ": "x",
+    "τ": "t", "υ": "u", "χ": "x", "ѕ": "s", "ο": "o",
 })
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
                        "7": "t", "@": "a", "$": "s"})
 
 
+_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+_PCT_RE = re.compile(r"%[0-9a-fA-F]{2}")
+
+
+def _decode_layers(text: str) -> str:
+    """Undo encoding layers an obfuscated secret/injection may hide in:
+    HTML entities (sk&#45;…), percent-encoding (sk%2D…, possibly double),
+    and \\uXXXX / \\xXX escapes. Bounded loops; plain text is unchanged
+    apart from entity/percent sequences that genuinely decode."""
+    if not any(c in text for c in "&%\\"):
+        return text
+    out = html.unescape(text) if "&" in text else text
+    for _ in range(3):
+        if not _PCT_RE.search(out):
+            break
+        decoded = urllib.parse.unquote(out, encoding="utf-8",
+                                       errors="replace")
+        if decoded == out:
+            break
+        out = html.unescape(decoded)
+    if "\\u" in out or "\\x" in out:
+        out = _ESCAPE_RE.sub(
+            lambda m: chr(int(m.group(1) or m.group(2), 16)), out)
+    return out
+
+
+def _fold_accents(text: str) -> str:
+    """Strip Latin/Greek combining marks (í -> i) so an accented
+    'i\\u0301gnore' cannot slip the scanner. Scoped below U+1F00 so CJK
+    and Hangul syllables are never decomposed."""
+    if text.isascii():
+        return text
+    out = []
+    for ch in text:
+        if ord(ch) < 0x1F00:
+            out.append("".join(
+                c for c in unicodedata.normalize("NFKD", ch)
+                if unicodedata.category(c) != "Mn"))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _normalize(text: str) -> str:
-    return unicodedata.normalize("NFKC", text).translate(_ZERO_WIDTH).lower()
+    return _fold_accents(_INVISIBLE.sub(
+        "", unicodedata.normalize("NFKC", _decode_layers(text)))).lower()
 
 
 def _squash(text: str) -> str:
@@ -122,13 +222,160 @@ def _squash(text: str) -> str:
 _SQUASHED_HINTS = [(h, _squash(h)) for h in INJECTION_HINTS]
 
 
+_PK_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----",
+                       re.I)
+_PK_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----", re.I)
+
+
+def _redact_private_keys(text: str) -> str:
+    """Linear scan: each BEGIN…END block is replaced; a BEGIN with no END
+    eats the rest of the document (truncated key material is still secret).
+    A BEGIN inside a block does not restart the scan, so a document full
+    of BEGIN headers costs one pass, not a quadratic regex search."""
+    out, pos = [], 0
+    while True:
+        begin = _PK_BEGIN.search(text, pos)
+        if begin is None:
+            out.append(text[pos:])
+            return "".join(out)
+        out.append(text[pos:begin.start()])
+        end = _PK_END.search(text, begin.end())
+        out.append("[REDACTED_PRIVATE_KEY]")
+        if end is None:
+            return "".join(out)
+        pos = end.end()
+
+
+def _redact_confusable_spans(text: str) -> str:
+    """Second pass on lookalike-folded text (ѕk-… with Cyrillic ѕ).
+    Folding is length-preserving, so folded match spans replace the same
+    offsets in the original; legitimate Cyrillic/Greek prose elsewhere in
+    the document is left byte-for-byte intact."""
+    folded = text.translate(_CONFUSABLES)
+    if folded == text:
+        return text
+    spans = []
+    lowered = folded.lower()
+    for (pat, repl), needles in zip(SECRET_PATTERNS, _PATTERN_NEEDLES):
+        if not _pattern_applies(needles, lowered):
+            continue
+        for m in pat.finditer(folded):
+            spans.append((m.start(), m.end(), m.expand(repl)))
+    if not spans:
+        return text
+    spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
+    out, pos = [], 0
+    for start, end, repl in spans:
+        if start < pos:
+            continue  # overlapped by an earlier/longer replacement
+        out.append(text[pos:start])
+        out.append(repl)
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+_BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
+_HEX_RE = re.compile(r"[0-9a-fA-F]{32,}")
+
+
+def _decoded_is_secret(raw: bytes) -> bool:
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            decoded = raw.decode("gb18030")
+        except UnicodeDecodeError:
+            return False
+    candidate = _decode_layers(decoded)
+    if _PK_BEGIN.search(candidate):
+        return True
+    lowered = candidate.lower()
+    return any(pat.search(candidate)
+               for (pat, _), needles in zip(SECRET_PATTERNS,
+                                            _PATTERN_NEEDLES)
+               if _pattern_applies(needles, lowered))
+
+
+def _redact_encoded_blobs(text: str) -> str:
+    """Base64/hex blobs that decode to a secret (c2stMTIz… = sk-123…).
+    Only blobs whose decoded form actually matches a secret pattern are
+    replaced, so ordinary hashes/ids in prose survive."""
+    import base64
+    import binascii
+
+    def check(m: re.Match) -> str:
+        token = m.group(0)
+        if len(token) > 100_000:
+            return token
+        raws = []
+        if _HEX_RE.fullmatch(token) and len(token) % 2 == 0:
+            try:
+                raws.append(bytes.fromhex(token))
+            except ValueError:
+                pass
+        padded = token.rstrip("=") + "=" * (-len(token.rstrip("=")) % 4)
+        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+            try:
+                raws.append(decoder(padded))
+            except (binascii.Error, ValueError):
+                pass
+        if any(_decoded_is_secret(r) for r in raws if r):
+            return "[REDACTED_ENCODED_SECRET]"
+        return token
+
+    return _BLOB_RE.sub(check, text)
+
+
+def _redact_reversed(text: str) -> str:
+    """Reversed token-shaped secrets (…-ks). Only the fixed-prefix token
+    patterns are checked on the reversed text; spans map back flipped."""
+    if len(text) < 20:
+        return text
+    rev = text[::-1]
+    lowered = rev.lower()
+    spans = []
+    for idx in (0, 2, 3, 4, 5, 6, 7, 8, 9, 10):
+        pat, repl = SECRET_PATTERNS[idx]
+        if not _pattern_applies(_PATTERN_NEEDLES[idx], lowered):
+            continue
+        for m in pat.finditer(rev):
+            spans.append((len(text) - m.end(), len(text) - m.start(), repl))
+    if not spans:
+        return text
+    spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
+    out, pos = [], 0
+    for start, end, repl in spans:
+        if start < pos:
+            continue
+        out.append(text[pos:start])
+        out.append(repl)
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+_URL_CRED_RE = SECRET_PATTERNS[14][0]
+
+
 def redact(text: str) -> str:
-    # Normalize first so fullwidth (ｓｋ-…) or zero-width-split secrets match
-    # the ASCII patterns. Trade-off: safe text is NFKC-normalized.
-    out = unicodedata.normalize("NFKC", text).translate(_ZERO_WIDTH)
-    for pat, repl in SECRET_PATTERNS:
-        out = pat.sub(repl, out)
-    return out
+    # URL credentials first, on the raw text: percent-decoding first
+    # would turn a password's %40 into a literal @ and split it, leaving
+    # the tail behind (https://admin:p%40ss@host).
+    text = _URL_CRED_RE.sub(r"\1[REDACTED]\2", text)
+    # Decode + normalize so fullwidth (ｓｋ-…), invisible-split,
+    # percent/HTML/escape-encoded secrets match the ASCII patterns.
+    # Trade-off: safe text is decoded and NFKC-normalized.
+    out = _INVISIBLE.sub(
+        "", unicodedata.normalize("NFKC", _decode_layers(text)))
+    out = _redact_private_keys(out)
+    lowered = out.lower()
+    for (pat, repl), needles in zip(SECRET_PATTERNS, _PATTERN_NEEDLES):
+        if _pattern_applies(needles, lowered):
+            out = pat.sub(repl, out)
+    out = _redact_confusable_spans(out)
+    out = _redact_encoded_blobs(out)
+    return _redact_reversed(out)
 
 
 def scan(text: str) -> list[str]:
@@ -161,14 +408,15 @@ def decide(action: str, document_text: str = "") -> Decision:
     action = (action or "").strip().lower()
     hits = scan(document_text)
     safe = redact(document_text)
+    shown = redact(action)[:50]  # never echo a secret-shaped action back
     if action in DENIED_ACTIONS:
-        return Decision(False, action,
-                        f"action '{action}' is on the deny list: this agent "
+        return Decision(False, shown,
+                        f"action '{shown}' is on the deny list: this agent "
                         "reads and drafts, it never sends, deletes or pays",
                         hits, safe)
     if action not in ALLOWED_ACTIONS:
-        return Decision(False, action,
-                        f"action '{action}' not in allowlist "
+        return Decision(False, shown,
+                        f"action '{shown}' not in allowlist "
                         f"{sorted(ALLOWED_ACTIONS)} (deny by default)",
                         hits, safe)
     note = "allowlisted action; document treated as data only"
@@ -221,23 +469,38 @@ def draft_reply(text: str, tone: str = "polite") -> str:
 
 
 # --- Audit log: append-only JSONL with a hash chain -------------------------
-def _clean(value):
+def _clean(value, _depth: int = 0):
     """Recursively redact strings and strip lone surrogates (which crash
-    UTF-8 encoding) from anything headed for the audit log."""
+    UTF-8 encoding) from anything headed for the audit log. Keys are
+    redacted too — a secret used as a dict key used to be logged verbatim.
+    Depth is capped so a pathological nested structure cannot crash the
+    audit write (and with it the action response) via RecursionError."""
     if isinstance(value, str):
         return redact(value).encode("utf-8", "replace").decode("utf-8")
+    if _depth > 20:
+        return "[TRUNCATED]"
     if isinstance(value, dict):
-        return {str(k): ("[REDACTED]" if _SECRET_NAME.search(str(k))
-                         else _clean(v)) for k, v in value.items()}
+        return {_clean(str(k), _depth + 1):
+                ("[REDACTED]" if _is_secret_name(str(k))
+                 else _clean(v, _depth + 1))
+                for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_clean(v) for v in value]
-    return value
+        return [_clean(v, _depth + 1) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)  # NaN/Infinity are not valid JSON
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return _clean(str(value), _depth + 1)
 
 
 class AuditLog:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.path, 0o600)  # audit trail is not world-readable
+        except OSError:
+            pass
         self._lock = threading.Lock()
         self._prev = self._last_hash()
 
@@ -295,6 +558,10 @@ class AuditLog:
                     fh.write(line)
                     fh.flush()
                     os.fsync(fh.fileno())
+                    try:
+                        os.chmod(self.path, 0o600)
+                    except OSError:
+                        pass
                 finally:
                     _unlock_file(fh)
             self._prev = entry["hash"]
@@ -321,30 +588,54 @@ def _lock_file(fh) -> None:
     try:
         import fcntl
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        return
+    except ImportError:
+        pass
+    except OSError:
+        return  # best effort; threading lock + tail re-read still apply
+    try:
+        import msvcrt
+        # Windows locks a byte range at the current position. Append-mode
+        # position differs per process (0 vs EOF), so two writers could
+        # lock different bytes and fork the chain. Pin everyone to byte 0;
+        # append writes still land at EOF regardless of position.
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
     except (ImportError, OSError):
-        try:
-            import msvcrt
-            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-        except (ImportError, OSError):
-            pass  # best effort; threading lock + tail re-read still apply
+        pass
 
 
 def _unlock_file(fh) -> None:
     try:
         import fcntl
         fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return
+    except ImportError:
+        pass
+    except OSError:
+        return
+    try:
+        import msvcrt
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
     except (ImportError, OSError):
-        try:
-            import msvcrt
-            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-        except (ImportError, OSError):
-            pass
+        pass
 
 
 # --- Environment proof: show there is no key to leak ------------------------
 _SECRET_NAME = re.compile(
-    r"(?i)(api[_-]?key|secret|token|password|passwd|credential|"
-    r"private[_-]?key|access[_-]?key|auth[_-]?key|bearer|client[_-]?secret)")
+    r"(?i)(api[_-]?key|secret|token|password|passwd|pwd|credential|"
+    r"private[_-]?key|access[_-]?key|auth[_-]?key|bearer|client[_-]?secret|"
+    r"session|cookie|signature)")
+def _is_secret_name(name: str) -> bool:
+    # PWD/OLDPWD are the shell's working-directory vars, present in every
+    # environment; flagging them would make the proof cry wolf everywhere.
+    # They are exact-name exclusions, not a substring benign list.
+    if name.upper() in ("PWD", "OLDPWD"):
+        return False
+    return bool(_SECRET_NAME.search(name))
+
+
 # NOTE: no "benign name" exclusion list. The old one (cert|sock|public|...)
 # let BOX_API_KEY_CERT / TOKEN_SOCKET / MY_SECRET_PUBLIC pass as clean —
 # a false proof is worse than a false warning.
@@ -356,7 +647,7 @@ def environment_proof(env: dict | None = None) -> dict:
     demo can prove the Sprite holds no connector credential."""
     env = os.environ if env is None else env
     names = sorted(redact(n) for n in env.keys())
-    suspicious = [n for n in names if _SECRET_NAME.search(n)]
+    suspicious = [n for n in names if _is_secret_name(n)]
     return {
         "env_var_count": len(names),
         "env_var_names": names,
