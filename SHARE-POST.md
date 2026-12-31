@@ -75,3 +75,5 @@ unmarked split/reversed values, a grouped secret straddling a
 trailing letters chunks beyond the first) are pinned in the
 test suite.
 This note is a local draft update, not part of the posted text.
+
+Round-9 hardening (111 local tests, 2026-12-31) redeployed; live acceptance 11/11. Residuals: 22+ nesting layers, >1024-group straddle, unmarked split/reversed.

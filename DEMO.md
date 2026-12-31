@@ -37,3 +37,5 @@ the allowlist says no — and the Box client can't even issue a DELETE."
 ## 1:25–1:30 Close
 Click **Prove no key here**: env var names listed, zero secret-shaped.
 "It can't leak what it never held. Snowglobe Gatekeeper, on Sprites."
+
+Round-9 hardening (111 local tests, 2026-12-31) redeployed; live acceptance 11/11. Residuals: 22+ nesting layers, >1024-group straddle, unmarked split/reversed.

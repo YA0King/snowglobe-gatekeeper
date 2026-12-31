@@ -79,3 +79,5 @@ redacted and refused.
   straddling a >256-group chunk boundary, non-uniform
   whitespace-joined trailing letters chunks beyond the first.
   Demo video not re-recorded for round 8.
+
+Round-9 hardening (111 local tests, 2026-12-31) redeployed; live acceptance 11/11. Residuals: 22+ nesting layers, >1024-group straddle, unmarked split/reversed.
