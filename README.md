@@ -102,7 +102,10 @@ allowlist, `/api/proof` shows `secret_shaped_names: []` and
 ## Verified live (2026-12-31, round-2 hardening redeploy)
 A second self-audit round (quoted-printable injection decoding,
 huge-size entry sanitization, audit-log tail handling) brought the
-suite to 40 tests, all passing locally. The hardened build was
+suite to 41 tests, all passing locally (a third round on
+2026-12-31 added modern provider token formats — GitHub fine-grained
+PATs, Hugging Face, Groq, SendGrid, Telegram bot, Replicate, xAI,
+Twilio SK, DigitalOcean, Shopify, Google OAuth — to the redactor). The hardened build was
 redeployed to the same Sprite on 2026-12-31 (service env
 `GATEKEEPER_ALLOW_OPEN=1` for the explicitly public demo) and
 re-verified live: root 200, `/api/list` source `box-connector`,

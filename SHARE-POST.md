@@ -30,7 +30,7 @@ Built fresh during Hack-mas, Python stdlib only, no card — the $1 welcome
 credit covered it. u/flydotio
 
 ## Update since posting
-Two self-audit hardening rounds followed (40 local tests passing); the
+Three self-audit hardening rounds followed (41 local tests passing); the
 hardened build was redeployed 2026-12-30 and 2026-12-31. The live
 summarize now flags 9 injection hints on the poisoned doc, with no
 `safe_text` field in the response and `chain_valid: true` on

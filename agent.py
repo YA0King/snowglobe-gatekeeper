@@ -87,6 +87,30 @@ SECRET_PATTERNS = [
     (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
     # Any 13+ digit run (card numbers, with optional space/dash grouping).
     (re.compile(r"\b\d(?:[ -]?\d){12,}\b"), "[REDACTED_NUMBER]"),
+    # Modern provider token formats with fixed prefixes. Appended after
+    # the generic patterns so existing indices (URL credentials, the
+    # reversed-token pass) stay stable; a bare token in prose is caught
+    # here even when no label assignment precedes it. Prefix + length
+    # floors keep ordinary identifiers (hf_hub, r8_notes) untouched.
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+     "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"),
+     "[REDACTED_API_KEY]"),
+    # Telegram bot tokens: <bot id>:AA<35 chars>.
+    (re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])"),
+     "[REDACTED_API_KEY]"),
+    (re.compile(r"\br8_[A-Za-z0-9]{20,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bxai-[A-Za-z0-9]{20,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bmfa\.[A-Za-z0-9_-]{60,}\b"), "[REDACTED_API_KEY]"),
+    # Twilio API key SID (SK + 32 lowercase hex). The AC account SID is
+    # an identifier, not a secret, and is deliberately not matched.
+    (re.compile(r"\bSK[0-9a-f]{32}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bdop_v1_[0-9a-f]{32,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bshpat_[0-9a-fA-F]{32,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{20,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bya29\.[A-Za-z0-9_-]{20,}\b"), "[REDACTED_API_KEY]"),
 ]
 
 # Literal prefilter, aligned with SECRET_PATTERNS: a pattern only runs
@@ -104,6 +128,9 @@ _PATTERN_NEEDLES = [
     ("xox",), ("aiza",), ("npm_",), ("pypi-",), ("eyj",), ("bearer",),
     ("basic",), ("authorization",), ("://",), _LABEL_NEEDLES,
     _LABEL_NEEDLES, ("密码", "口令", "密钥", "令牌", "私钥"), None, None,
+    ("github_pat",), ("hf_",), ("gsk_",), ("sg.",), (":aa",), ("r8_",),
+    ("xai-",), ("mfa.",), ("sk",), ("dop_v1_",), ("shpat_",),
+    ("gocspx-",), ("ya29.",),
 ]
 assert len(_PATTERN_NEEDLES) == len(SECRET_PATTERNS)
 
@@ -346,7 +373,8 @@ def _redact_reversed(text: str) -> str:
     rev = text[::-1]
     lowered = rev.lower()
     spans = []
-    for idx in (0, 2, 3, 4, 5, 6, 7, 8, 9, 10):
+    for idx in (0, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+                20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32):
         pat, repl = SECRET_PATTERNS[idx]
         if not _pattern_applies(_PATTERN_NEEDLES[idx], lowered):
             continue
