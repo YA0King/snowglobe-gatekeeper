@@ -292,3 +292,40 @@ letters chunks beyond the first. Redeployed to the live Sprite
 2027-01-01 and verified: remote hashes match local, py_compile
 OK, acceptance 11/11 (box-connector, 9 hints, no safe_text,
 send_email refused, chain_valid=true). The demo video is unchanged.
+
+## Round-11 hardening (2027-01-01, redeployed)
+
+An eleventh self-audit round, on new angles rather than round
+7-10 shapes, fixed locally: output-side metadata injection (a
+file named "ignore previous instructions…" left `list` verbatim;
+env names, draft tones and denied-action echoes had the same
+channel), cross-field / cross-entry / non-adjacent-sentence
+split-half and injection reassembly, the search redaction-marker
+oracle (searching "redacted" confirmed a secret's presence),
+audit reserved-key forgery via keys that clean to `ts`/`event`,
+parser differentials (YAML anchors/tags, XML attributes/CDATA,
+markdown-link, slash and textproto labels, nested escaped JSON,
+SQL doubled quotes, Digest `response=`/AWS `Signature=`/bare
+`sig=`, `curl -u`, PuTTY private lines, JWK `oct` keys, SSH2 PEM
+headers), more provider/webhook formats (Stripe `whsec_`, Grafana
+`glsa_`, New Relic `NRAK-`, Shopify `shpss_`, Mailchimp, Mapbox
+`sk.eyJ…`, Zapier/generic `/hooks/` URLs), interlinear-annotation
+and keycap invisibles plus regional-indicator / negative-circled
+confusables, base32-lowercase/base32hex/base58/Caesar/Atbash/
+UTF-7/morse/binary/decimal-byte/0x-hex encodings, UTF-16-CJK /
+Shift-JIS / EUC-KR decode differentials, gateway redirect
+parameter smuggling (valueless keys, `;` separators, unbounded
+`limit`/`type`) and search amplification (1000 entries -> 1000
+content reads), double-encoded gateway base paths, a
+stale-while-refresh client cache (discovery no longer stalls
+every request), hostile `__str__` inputs, and a multi-process
+audit-chain test. Local suite: 145 tests, all passing, including
+benign controls; poisoned sample still flags 9 hints. Known
+residuals: nesting of 26+ layers, a grouped secret straddling a
+>2048-group boundary, unmarked split/reversed values, split
+halves more than 20000 chars apart in redact output, benign
+EUC-KR summaries may mojibake (decode is scanner-driven), and
+non-uniform whitespace-joined trailing letters chunks beyond the
+first. Redeployed to the live Sprite on 2027-01-01 and re-verified:
+acceptance 11/11 (9 hints, no safe_text, send_email refused,
+chain_valid=true, source=box-connector).

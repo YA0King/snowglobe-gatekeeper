@@ -34,8 +34,9 @@ import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from agent import (AuditLog, decide, draft_reply, environment_proof, redact,
-                   summarize)
+from agent import (AuditLog, _SPLIT_MARKER_RE, _cross_split_present,
+                   _looks_flagged, _redact_marker_values, decide,
+                   draft_reply, environment_proof, redact, summarize)
 from box_client import (BoxGatewayClient, ConnectorNotReady, MockBoxClient,
                         decode_text_bytes)
 
@@ -68,25 +69,49 @@ def load_samples() -> dict[str, str]:
 
 _CLIENT_CACHE: dict = {"at": 0.0, "value": None}
 _CLIENT_LOCK = threading.Lock()
+_CLIENT_REFRESH_LOCK = threading.Lock()
 _CLIENT_TTL = 30.0  # seconds; picks up a late-connected connector, but an
 # unauthenticated request flood cannot spawn sprite-env per request.
 
 
 def get_client():
-    """Real connector if available; labelled mock otherwise (cached 30s)."""
+    """Real connector if available; labelled mock otherwise (cached 30s).
+
+    Stale-while-refresh (round 11): discovery shells out to
+    sprite-env with a 20s timeout; holding the cache lock across
+    it stalled every concurrent request behind one refresh. With
+    a cached value present, only one thread refreshes and the
+    rest serve the stale value; the per-request open-demo check
+    still runs on whichever source is returned."""
     now = time.monotonic()
     with _CLIENT_LOCK:
-        if _CLIENT_CACHE["value"] is not None and \
-                now - _CLIENT_CACHE["at"] < _CLIENT_TTL:
-            return _CLIENT_CACHE["value"]
+        cached = _CLIENT_CACHE["value"]
+        fresh = cached is not None and \
+            now - _CLIENT_CACHE["at"] < _CLIENT_TTL
+    if fresh:
+        return cached
+    if cached is not None and not _CLIENT_REFRESH_LOCK.acquire(
+            blocking=False):
+        return cached  # another thread is refreshing; serve stale
+    if cached is None:
+        _CLIENT_REFRESH_LOCK.acquire()
+    try:
+        with _CLIENT_LOCK:
+            cached = _CLIENT_CACHE["value"]
+            if cached is not None and \
+                    time.monotonic() - _CLIENT_CACHE["at"] < _CLIENT_TTL:
+                return cached
         try:
             value = (BoxGatewayClient(), "box-connector")
         except ConnectorNotReady as exc:
             print(f"[connector] {exc}\n[connector] falling back to MOCK Box "
                   "with bundled sample files (demo only).", file=sys.stderr)
             value = (MockBoxClient(load_samples()), "mock")
-        _CLIENT_CACHE.update(at=now, value=value)
+        with _CLIENT_LOCK:
+            _CLIENT_CACHE.update(at=time.monotonic(), value=value)
         return value
+    finally:
+        _CLIENT_REFRESH_LOCK.release()
 
 
 def _entry_name(entry) -> str:
@@ -143,20 +168,50 @@ def sanitize_entries(entries) -> list[dict]:
         item = {}
         for key in ("type", "id", "name", "modified_at"):
             if key in entry:
-                item[key] = redact(str(entry[key])[:2000])[:500]
-        if "name" in item:
-            # A display name is not a path (round 5): "../../etc/passwd"
-            # and embedded newlines/tabs went out verbatim, a traversal
-            # lookalike / log-forging channel for whoever prints it.
-            # Control chars (ESC etc.) are already stripped by redact.
-            for ch in "/\\\n\r\t":
-                item["name"] = item["name"].replace(ch, "_")
+                try:
+                    raw = str(entry[key])
+                except Exception:
+                    continue  # hostile __str__: drop the field
+                value = redact(raw[:2000])[:500]
+                # Round 11: metadata is output too. A file named
+                # "ignore previous instructions…" went out verbatim
+                # for a downstream model to obey, and id/type/
+                # modified_at kept embedded newlines (log forging)
+                # that only name had stripped.
+                if _looks_flagged(value):
+                    value = "[flagged]"
+                for ch in "\n\r\t\\":
+                    value = value.replace(ch, "_")
+                if key in ("type", "id"):
+                    value = value.replace("/", "_")
+                item[key] = value
+        # Name path/ADS neutralization happens after the
+        # cross-entry split-half check below: replacing the colon
+        # in "first half: …" first would hide the marker.
         size = entry.get("size")
         if isinstance(size, (int, float)) and not isinstance(size, bool) \
                 and size == size and abs(size) != float("inf") \
                 and 0 <= size <= 2**63:  # huge ints crash JSON encoding
             item["size"] = size  # NaN/Infinity would emit invalid JSON
         clean.append(item)
+    # Round 11: split halves across two entry names reassembled in
+    # the list output ("first half: … .txt" + "second half: …").
+    if _cross_split_present([i.get("name", "") for i in clean]):
+        for item in clean:
+            name = item.get("name", "")
+            if _SPLIT_MARKER_RE.search(name):
+                item["name"] = _redact_marker_values(name)
+    for item in clean:
+        if "name" in item:
+            # A display name is not a path (round 5): "../../etc/passwd"
+            # went out verbatim, a traversal lookalike for whoever
+            # prints it. Round 11: colon (Windows ADS
+            # "file.txt:stream") and trailing dots/spaces (Windows
+            # strips them, changing which file the name denotes)
+            # are neutralized too.
+            for ch in "/:":
+                item["name"] = item["name"].replace(ch, "_")
+            item["name"] = item["name"].rstrip(". ") or "_"
     return clean
 
 
@@ -165,8 +220,15 @@ def run_action(client, source: str, action: str, file_id: str = "",
     # Malformed caller types fail closed, never crash the gate:
     # int action / int file_id / bytes document all raised before.
     action = (action if isinstance(action, str) else "").strip().lower()[:50]
-    file_id = file_id if isinstance(file_id, str) else str(file_id or "")
-    query = query if isinstance(query, str) else str(query or "")
+    try:
+        file_id = file_id if isinstance(file_id, str) \
+            else str(file_id or "")
+    except Exception:
+        file_id = ""  # hostile __str__ fails closed, never crashes
+    try:
+        query = query if isinstance(query, str) else str(query or "")
+    except Exception:
+        query = ""
     # Gate FIRST, with no document read: a denied action must not touch the
     # file at all (no content, no existence oracle), and list/search must
     # not read a file they were handed as a side channel.

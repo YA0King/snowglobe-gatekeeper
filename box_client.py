@@ -43,6 +43,26 @@ class ConnectorNotReady(RuntimeError):
     """Box connector missing/restricted — carries the admin next step."""
 
 
+def _decode_score(text: str) -> float:
+    """Plausibility of a candidate decoding: common CJK/kana/hangul
+    and printable ASCII score, controls/private-use/replacement
+    penalize. Used to tell UTF-16 CJK bytes from GBK bytes."""
+    if not text:
+        return 0.0
+    score = 0.0
+    for c in text:
+        o = ord(c)
+        if 0x4E00 <= o <= 0x9FFF or 0x3040 <= o <= 0x30FF \
+                or 0xAC00 <= o <= 0xD7A3:
+            score += 2
+        elif 32 <= o <= 126 or c in "\t\n\r":
+            score += 1
+        elif o < 32 or 0x7F <= o <= 0x9F or 0xE000 <= o <= 0xF8FF \
+                or o == 0xFFFD:
+            score -= 3
+    return score / len(text)
+
+
 def decode_text_bytes(raw: bytes) -> str:
     """Decode a document's bytes. Windows-era Chinese documents are often
     GBK/GB18030 or UTF-16 (Notepad); decoding those as UTF-8-with-replace
@@ -67,12 +87,66 @@ def decode_text_bytes(raw: bytes) -> str:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         pass
+    # Round 11 parser differentials. BOM-less UTF-16 CJK has almost
+    # no NUL bytes (both bytes of a CJK codepoint are non-zero), so
+    # the parity check above missed it and GB18030/latin-1 turned
+    # it to garbage the scanner could not read. Compare candidate
+    # decodings by plausibility; GBK text byte-swapped into UTF-16
+    # lands in hangul/private ranges and scores far below the
+    # correct GB18030 reading, so benign GBK is not stolen.
+    gb_text = None
     try:
-        return raw.decode("gb18030")
+        gb_text = raw.decode("gb18030")
     except UnicodeDecodeError:
-        # Latin-1 never fails and preserves Western text (café) that
-        # UTF-8-with-replacement used to mangle into U+FFFD.
-        return raw.decode("latin-1")
+        pass
+    if len(raw) >= 8 and len(raw) % 2 == 0:
+        best = max((raw.decode(enc, errors="replace")
+                    for enc in ("utf-16-le", "utf-16-be")),
+                   key=_decode_score)
+        if _decode_score(best) >= 1.2 and (
+                gb_text is None
+                or _decode_score(best) > _decode_score(gb_text) + 0.5):
+            return best
+    if gb_text is not None:
+        # Shift-JIS Japanese: kana are a strong signal GB18030
+        # cannot produce from these bytes (it yields rare kanji
+        # mojibake); GBK Chinese decoded as Shift-JIS fails strict
+        # or yields halfwidth kana, not full kana.
+        try:
+            sjis = raw.decode("shift_jis")
+        except UnicodeDecodeError:
+            sjis = None
+        if sjis is not None:
+            kana = sum(0x3040 <= ord(c) <= 0x30FF for c in sjis)
+            if kana >= 3 and kana / max(1, len(sjis)) >= 0.15:
+                return sjis
+        # EUC-KR Korean vs GBK Chinese is genuinely ambiguous by
+        # charset statistics (each decodes as the other's script),
+        # so let the gate decide: if the EUC-KR reading carries a
+        # flagged phrase or a secret the GB18030 reading hides,
+        # return it so redaction/scanning can act. Benign Korean
+        # summaries may still mojibake — a quality residual, not a
+        # leak.
+        try:
+            euckr = raw.decode("euc_kr")
+        except UnicodeDecodeError:
+            euckr = None
+        if euckr is not None and euckr != gb_text:
+            hangul = sum(0xAC00 <= ord(c) <= 0xD7A3 for c in euckr)
+            if hangul / max(1, len(euckr)) >= 0.3:
+                try:
+                    from agent import redact, scan
+                    # redact() alone differing is not enough: NFKC
+                    # punctuation folding differs on ordinary GBK
+                    # text too. Require an actual flag/marker.
+                    if scan(euckr) or "[REDACTED" in redact(euckr):
+                        return euckr
+                except Exception:
+                    pass
+        return gb_text
+    # Latin-1 never fails and preserves Western text (café) that
+    # UTF-8-with-replacement used to mangle into U+FFFD.
+    return raw.decode("latin-1")
 
 
 def _validate_gateway(url: str) -> str:
@@ -101,7 +175,15 @@ def _validate_gateway(url: str) -> str:
     # (http://gw/../admin + /2.0/…), on some servers differently than here.
     lowered = parts.path.lower()
     if any(seg in (".", "..") for seg in parts.path.split("/")) or \
-            any(enc in lowered for enc in ("%2e", "%2f", "%5c")):
+            any(enc in lowered for enc in
+                ("%2e", "%2f", "%5c",
+                 # Round 11: double-encoded separators (%252e…)
+                 # and encoded delimiters (%3b matrix, %3f query,
+                 # %23 fragment, %26 &) — a gateway that decodes
+                 # twice or splits on the decoded form routes the
+                 # appended allowlisted path somewhere else.
+                 "%252e", "%252f", "%255c",
+                 "%3b", "%3f", "%23", "%26")):
         raise ConnectorNotReady("gateway URL path contains dot/encoded segments")
     return url.rstrip("/")
 
@@ -175,19 +257,47 @@ class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
             base = old.path[:m.start()] if m else ""
         suffix = new.path[len(base):] if new.path.startswith(base + "/") \
             else ""
-        query = urllib.parse.parse_qs(new.query)
+        # Round 11: parse_qs drops valueless keys by default, so
+        # "?query=x&admin" passed the key allowlist while the
+        # gateway still received the admin flag; ";" is a param
+        # separator on some servers but not to parse_qs; and
+        # limit/type values were unbounded (limit=999999,
+        # type=folder broadened the read past what this client
+        # itself ever sends).
+        query = urllib.parse.parse_qs(new.query,
+                                      keep_blank_values=True)
         fields_ok = all(
             set(v.split(",")) <= self._FIELD_NAMES
             for v in query.get("fields", []))
+        limit_ok = all(v.isdigit() and v.isascii()
+                       and 1 <= int(v) <= 1000
+                       for v in query.get("limit", []))
+        type_ok = all(v == "file" for v in query.get("type", []))
+        query_ok = all(len(v) <= 500
+                       for v in query.get("query", []))
         if (new.scheme, new.netloc) != (old.scheme, old.netloc) or \
                 new.username or new.password or new.fragment or \
+                ";" in new.query or \
                 not _ALLOWED_PATH.fullmatch(suffix) or \
-                not set(query) <= self._QUERY_KEYS or not fields_ok:
+                not set(query) <= self._QUERY_KEYS or not fields_ok \
+                or not limit_ok or not type_ok or not query_ok:
             raise urllib.error.HTTPError(
                 req.full_url, code,
                 "redirect outside the read-only allowlist refused",
                 headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_MARKER_RE = re.compile(r"\[REDACTED[^\]]*\]", re.I)
+
+
+def _strip_markers(text: str) -> str:
+    """Redacted text with the redaction markers themselves removed.
+    Round 11: searching "redacted" matched the [REDACTED_…] marker
+    and confirmed a document holds a secret, even though the
+    "[redacted" query was already refused. Benign uses of the word
+    in the document still match."""
+    return _MARKER_RE.sub(" ", text)
 
 
 class BoxGatewayClient:
@@ -274,8 +384,12 @@ class BoxGatewayClient:
              "fields": "type,id,name,size,modified_at",
              "limit": limit}))
         verified = []
-        for entry in self._entries(data):
-            name = redact(str(entry.get("name", ""))).casefold()
+        # Round 11: a hostile/broken gateway returning 1000 entries
+        # for a limit=20 search caused 1000 content reads. Only
+        # the requested limit is ever verified/returned.
+        for entry in self._entries(data)[:limit]:
+            name = _strip_markers(
+                redact(str(entry.get("name", "")))).casefold()
             if all(t in name for t in terms):
                 verified.append(entry)
                 continue
@@ -286,7 +400,7 @@ class BoxGatewayClient:
                 text = self.read_file_text(file_id, max_bytes=100_000)
             except Exception:
                 continue  # unverifiable hit: fail closed
-            haystack = redact(text).casefold()
+            haystack = _strip_markers(redact(text)).casefold()
             if all(t in haystack for t in terms):
                 verified.append(entry)
         return verified
@@ -338,7 +452,8 @@ class MockBoxClient:
             return []
         limit = self._clamp(limit, 20)
         return [e for e in self.list_folder(limit=10_000)
-                if q in redact(self._files[e["id"]]).casefold()][:limit]
+                if q in _strip_markers(
+                    redact(self._files[e["id"]])).casefold()][:limit]
 
     def read_file_text(self, file_id: str, max_bytes: int = 200_000) -> str:
         return self._files[file_id][:_clamp_bytes(max_bytes)]
