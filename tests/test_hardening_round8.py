@@ -209,16 +209,16 @@ def test_benign_controls_intact():
 def test_known_residuals_pinned():
     # Documented residuals, pinned so a future fix flips this
     # test instead of silently changing the claim. A grouped
-    # secret straddling the 256-group chunk boundary inside a
+    # secret straddling the 2048-group chunk boundary inside a
     # longer run: neither chunk alone decode-verifies, so
     # fragments remain. Non-uniform whitespace-joined trailing
     # letters chunks beyond the first remain indistinguishable
-    # from the prose words after a secret. Nesting of 14+
+    # from the prose words after a secret. Nesting of 26+
     # layers, a split with no explicit markers, and a reversed
     # value with no marker stay pinned in the round-7 file.
-    benign_hex = ("hello world quarterly report notes " * 30
+    benign_hex = ("hello world quarterly report notes " * 160
                   ).encode().hex()
-    run = _grouped(benign_hex[:500] + SECRET.encode().hex(), 2)
-    assert len(run.split()) > 256
+    run = _grouped(benign_hex[:4088] + SECRET.encode().hex(), 2)
+    assert len(run.split()) > 2048
     assert "6b" in redact("note " + run + " end")
     assert "ijkl" in redact("key sk 12345 67890ab cdefgh ijkl end")
