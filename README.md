@@ -211,3 +211,35 @@ build (97 tests), re-verified live on 2026-12-31 (acceptance
 11/11: box-connector source, 9 hints, no safe_text,
 send_email refused, chain_valid=true). The demo video is
 unchanged.
+
+## Round-8 hardening (2026-12-31, redeployed)
+
+An eighth self-audit round fixed, locally: `sk` bodies chunked with
+colon/semicolon/pipe separators (`sk-1234:5678:90ab:cdef:ghij` and
+the `;` / `|` / spaced / doubled / mixed forms, trailing
+letters-only chunks included), grouped provider bodies (`hf_`
+grouped under every separator, plus the same shapes for
+`gsk_`/`r8_`/`npm_`/`glpat-`/`xai-`/`pypi-`/`AKIA` — only `sk` had
+a grouped form; three chunks minimum with a digit in every
+non-trailing chunk, so prefix prose survives), `sk` with a
+comma-space or newline head and comma-space/newline chunk
+separators (`sk, 1234, …`, `sk\n1234\n…`, `sk 1234, 5678, …`,
+comma-newline trailing chunks), uniform 2/3-char grouped encoding
+joined by `|` or spaced punctuation (`73|6b|…`, `73 | 6b | …`,
+decode-verified), colon/semicolon/pipe/comma-joined encoded
+chunks, encoding nesting depth cap raised 8 → 12 (13 nested
+base64 layers verified in tests), and the grouped-encoding cap
+raised 128 → 256 groups. Local suite: 106 tests, all passing,
+including benign controls (language-code lists, prefix prose,
+tables, ratios, MAC addresses) and the poisoned sample still
+flagging 9 injection hints. Known residuals, pinned in
+`tests/test_hardening_round8.py` and the round-7 file: nesting of
+14+ layers, a split or reversed value with no explicit marker, a
+grouped secret straddling a chunk boundary inside a >256-group
+run, and non-uniform whitespace-joined trailing letters chunks
+beyond the first (indistinguishable from prose after a secret).
+This round is **redeployed** — the live Sprite runs this round-8
+build (106 tests), re-verified live on 2026-12-31 (root 200,
+box-connector source, 9 hints, no safe_text, send_email refused,
+proof secret_shaped_names empty, chain_valid=true). The demo
+video is unchanged.

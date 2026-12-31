@@ -8,6 +8,10 @@ file ids). Note: the live build has since been hardened and redeployed
 (2026-12-30, 2026-12-31; live build now 97 local tests after round-7 hardening redeploy on 2026-12-31, acceptance 11/11) — Act 2 now flags 9 injection
 hints on the poisoned doc. This demo video has **not** been
 re-recorded for round 6 or round 7 — the video still shows the earlier build.
+Round-8 hardening (106 local tests, 2026-12-31) has been
+**redeployed** and re-verified live (box-connector source,
+9 hints, no safe_text, send_email refused, chain_valid=true);
+the video has not been re-recorded for round 8 either.
 
 ## 0:00–0:15 Hook
 "This is my personal agent. It lives on a Fly Sprite and reads my Box files —

@@ -56,10 +56,16 @@ _SECRET_LABEL = (r"password|pass[ _-]?word|passwd|pwd|secret(?:[ _-]?key)?|"
 # so a long whitespace run after the digit chunks cannot make
 # the alternation backtrack over it.
 _SEP_WS = r"\s{1,8}+"
-_SEP_PUNCT = r"(?:\s{0,4}+[/%]+[ \t]?|\s{0,4}+\.+|\s{0,4}+,)"
-_SEP_PUNCT_OR_COMMA_SPACE = (r"(?:\s{0,4}+[/%]+[ \t]?|\s{0,4}+\.+"
-                             r"|\s{0,4}+,[ \t]?)")
-_SEP_UNIFORM = (r"(?:\s{0,4}+(?:[/%]+[ \t]?|\.+(?:[ \t])?|,[ \t]?)"
+# Round 8: colon/semicolon/pipe chunk separators, and whitespace
+# (including a newline) after ,;:| — "90ab,\ncdef,\nghij" and
+# "90ab:cdef:ghij" / "90ab; cdef; ghij" / "90ab | cdef | ghij"
+# leaked the trailing chunks whole. Dot keeps its no-space rule
+# so ". Revenue" stays a sentence boundary, not a chunk join.
+_SEP_PUNCT = (r"(?:\s{0,4}+[/%]+[ \t]?|\s{0,4}+\.+"
+              r"|\s{0,4}+[,;:|_-]+\s{0,4}+)")
+_SEP_PUNCT_OR_COMMA_SPACE = _SEP_PUNCT
+_SEP_UNIFORM = (r"(?:\s{0,4}+(?:[/%]+[ \t]?|\.+(?:[ \t])?"
+                r"|[,;:|_-]+\s{0,4}+)"
                 r"|\s{1,8}+)")
 _TRAILING_LETTER_CHUNKS = (
     r"(?:"
@@ -72,6 +78,14 @@ _TRAILING_LETTER_CHUNKS = (
     + rf"|(?:{_SEP_PUNCT_OR_COMMA_SPACE}|{_SEP_WS})[A-Za-z]{{4,16}}"
     + r"|\.[ \t](?-i:[a-z]{4,16})"
     + r")?")
+# Grouped provider body (round 8): 3+ chunks, digit in every
+# non-trailing chunk, bounded possessive separators.
+_GROUPED_PROVIDER_BODY = (
+    r"(?=(?:[A-Za-z0-9]{4,32}[\s./,%:;|_-]{1,8}+){2,}"
+    r"[A-Za-z0-9]{4,32})"
+    r"(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{4,32}"
+    r"(?:[\s./,%:;|_-]{1,8}+(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{4,32})+"
+    + _TRAILING_LETTER_CHUNKS + r"\b")
 SECRET_PATTERNS = [
     # Case-insensitive prefix (SK-… leaked) and ./, group separators
     # (sk-1234.5678.… / sk-1234,5678,… leaked verbatim, round-4 hunt).
@@ -84,7 +98,7 @@ SECRET_PATTERNS = [
                 r"\s*[-_.]\s*(?:ant-|proj-)?"
                 r"(?:[A-Za-z0-9_-]{16,}"
                 r"|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,15}"
-                r"(?:[\s./,%]+(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,})+"
+                r"(?:[\s./,%:;|]+(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,})+"
                 # trailing letters-only chunks (…90ab.cdef.ghij)
                 + _TRAILING_LETTER_CHUNKS + r")"
                 r"|(?:\s*[-_.]\s*)?[([{<]\s*"
@@ -296,14 +310,47 @@ SECRET_PATTERNS = [
     # mixing digits and letters (or 4+-char chunks totalling the
     # same), so language-code prose ("sk is a language code…",
     # "the sk locale files…", "sk 1234 is a short code") survives.
-    (re.compile(r"(?i)\b(?:sk|s\s*[-_.]\s*k)[ \t]+"
+    # Round 8: the head separator may also be a newline or
+    # ,;:| with optional spaces ("sk\n1234\n…", "sk, 1234, …",
+    # "sk:1234:…", "sk | 1234 | …") and chunk separators may mix
+    # comma-space / newline / colon / semicolon / pipe with the
+    # space form ("sk 1234, 5678, …", "sk 1234\n5678\n…") —
+    # each leaked whole. Digit-bearing chunks keep language-code
+    # lists ("sk, cs, pl") and "sk: internationalization" intact.
+    (re.compile(r"(?i)\b(?:sk|s\s*[-_.]\s*k)"
+                r"(?:\s+|\s*[,;:|]\s*)"
                 r"(?:(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])"
                 r"[A-Za-z0-9_-]{16,}"
                 r"|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,15}"
-                r"(?:[ \t]+(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,})+"
+                r"(?:[\s./,%:;|]+(?=[A-Za-z0-9_-]*\d)"
+                r"[A-Za-z0-9_-]{4,})+"
                 # trailing letters-only chunks ("… 90ab cdef ghij")
                 + _TRAILING_LETTER_CHUNKS + r")"
                 r"\b"),
+     "[REDACTED_API_KEY]"),
+    # Round-8 appends. Grouped provider bodies: only sk had a
+    # grouped form, so "hf_1234.5678.90ab.cdef.ghij" (and the
+    # / - _ , ", " newline : ; | variants, plus hf with a
+    # space/newline/punctuation head) leaked whole, as did the
+    # same shapes for gsk_/r8_/npm_/glpat-/xai-/pypi-/AKIA.
+    # At least three chunks are required (lookahead), every
+    # non-trailing chunk must carry a digit, and trailing
+    # letters-only chunks follow the sk rules — so "hf_hub",
+    # "hf_hub downloads: 1234 models; 5678 datasets" and other
+    # prefix prose survive.
+    (re.compile(r"\b(?:(?:hf|gsk|r8|npm|gh[pousr]|github_pat|"
+                r"dop_v1|shpat|glpat|xai|pypi|GOCSPX|ya29|mfa|"
+                r"xox[baprs]|SG)(?:[-_.]|\s*[,;:|]\s*|\s+)"
+                r"|AKIA(?:\s+|(?=\d)))"
+                + _GROUPED_PROVIDER_BODY),
+     "[REDACTED_API_KEY]"),
+    # No-separator grouped bodies ("sk1234:5678:…",
+    # "hf1234.5678.…"): the round-7 no-separator pattern only
+    # matched a single unbroken body. The body must start with
+    # a digit, so words merely starting with the prefix letters
+    # ("sketch 1234 5678", "skateboarding…") survive.
+    (re.compile(r"\b(?:sk|hf|gh[pousr]|gsk|r8|glpat|xai)(?=\d)"
+                + _GROUPED_PROVIDER_BODY),
      "[REDACTED_API_KEY]"),
 ]
 
@@ -341,6 +388,11 @@ _PATTERN_NEEDLES = [
      "glpat", "xai", "akia", "bearer", "basic", "npm", "pypi",
      "github_pat", "dop_v1", "shpat", "gocspx", "ya29", "mfa", "xox"),
     ("sk", "s-k", "s_k", "s.k"),
+    ("hf", "gsk", "r8", "npm", "gh", "github_pat", "dop_v1",
+     "shpat", "glpat", "xai", "pypi", "gocspx", "ya29", "mfa",
+     "xox", "akia", "sg"),
+    ("sk", "hf", "ghp", "gho", "ghu", "ghs", "ghr", "gsk", "r8",
+     "glpat", "xai"),
 ]
 assert len(_PATTERN_NEEDLES) == len(SECRET_PATTERNS)
 # One-regex trigger for _decoded_is_secret: every secret pattern implies
@@ -608,7 +660,7 @@ def _decode_layers(text: str) -> str:
     HTML entities (sk&#45;…), percent-encoding (sk%2D…), \\uXXXX /
     \\xXX / \\\\ escapes and quoted-printable, in any mixture and
     nesting (double/triple HTML entities, HTML+percent, \\\\u002d,
-    4-layer percent). One bounded loop (8 passes, stop when stable)
+    4-layer percent). One bounded loop (12 passes, stop when stable)
     replaces the old fixed order — HTML once, percent 3x, escapes
     once — under which each of those leaked. Every pass is O(n) and
     decoding only shrinks or preserves length, so the loop is not a
@@ -617,7 +669,7 @@ def _decode_layers(text: str) -> str:
     if not any(c in text for c in "&%\\="):
         return text
     out = text
-    for _ in range(8):
+    for _ in range(12):
         prev = out
         # Quoted-printable (=69=67… / soft line breaks): mail-borne
         # documents hide phrases this way; only decode when =XX
@@ -825,19 +877,21 @@ _HEX_RE = re.compile(r"[0-9a-fA-F]{32,}")
 def _decoded_is_secret(raw: bytes, _depth: int = 0,
                        _budget: list | None = None,
                        _seen: dict | None = None) -> bool:
-    """True when a decoding is (or, nested up to depth 8, contains) a
+    """True when a decoding is (or, nested up to depth 12, contains) a
     secret. Round 5: double-base64, base64(hex), hex(base64) and
     ROT13(base64) all sailed through the single-layer check; round 6
     found depth-4/5 nesting (b64^4, b64^5) still leaked; round 7
-    raised the depth cap 4 -> 8 after b64^6..b64^9 leaked. Recursion
-    is bounded (depth 8, 16 candidate tokens per layer, a per-token
+    raised the depth cap 4 -> 8 after b64^6..b64^9 leaked; round 8
+    raised it 8 -> 12 after b64^10..b64^12 leaked (the node budget
+    below is unchanged, so benign cost stays bounded). Recursion
+    is bounded (depth 12, 16 candidate tokens per layer, a per-token
     node budget, token length capped in _encoded_candidates) so
     benign blob fields stay cheap — the node budget, unchanged, is
     what caps benign cost, and depth-first search reaches a nested
     secret down the first branch long before it is spent. Tokens are
     memoized across the tree at the shallowest depth explored, so
     ROT13/reversed cycles (rot13 of rot13 = the original token) do
-    not re-expand at every level. Nesting of 10+ layers remains a
+    not re-expand at every level. Nesting of 14+ layers remains a
     documented residual."""
     try:
         decoded = raw.decode("utf-8")
@@ -856,7 +910,7 @@ def _decoded_is_secret(raw: bytes, _depth: int = 0,
                                          _PATTERN_NEEDLES)
             if _pattern_applies(needles, lowered)):
         return True
-    if _depth >= 8 or len(candidate) < 20:
+    if _depth >= 12 or len(candidate) < 20:
         return False
     if _budget is None:
         _budget = [192]
@@ -943,10 +997,22 @@ _SPLIT_BLOB_RE = re.compile(
 _SEP_BLOB_RE = re.compile(
     r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+_=]{8,1024}"
     r"(?:[./-][A-Za-z0-9+_=]{2,1024}){1,7}(?![A-Za-z0-9+/=_-])")
+# Colon/semicolon/pipe/comma-joined encoded chunks (round 8:
+# "c2stMTIz:NDU2Nzg5:…" leaked whole). Following chunks keep an
+# 8-char floor (final chunk excepted) so ordinary punctuated
+# prose ("quarterly, revenue grew…") rarely even forms a
+# candidate; decode verification decides the rest.
+_PUNCT_BLOB_RE = re.compile(
+    r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+_=]{8,1024}"
+    r"(?:(?:[ ]?[,;:|][ ]?|[,;:|]\n[ ]?)[A-Za-z0-9+_=]{8,1024}){1,6}"
+    r"(?:(?:[ ]?[,;:|][ ]?|[,;:|]\n[ ]?)[A-Za-z0-9+_=]{2,7})?"
+    r"(?![A-Za-z0-9+/=_-])")
 
 # Uniform 2/3-char grouped encoding (round 7 segment 3): hex in
 # 2-char groups and base64 in 2- or 3-char groups, joined by one
-# repeated separator (space/tab/newline, or . / _ , ; : -). The
+# repeated separator (space/tab/newline, or . / _ , ; : - and,
+# round 8, |, with optional spaces around the punctuation:
+# "73|6b|…", "73 | 6b | …", "73 : 6b : …" leaked whole). The
 # 4-8-char grouped pass and colon-hex below never saw these, so
 # "73 6b 2d …", "73.6b.2d.…", "c2 st MT …" and "c2s.tMT.IzN.…"
 # leaked whole (or, for space/dot hex, left head/tail groups after
@@ -956,43 +1022,44 @@ _SEP_BLOB_RE = re.compile(
 # segments), versions, coordinates, colour codes and benign
 # small-group base64 survive. Group count is capped so a huge
 # grouped dump is checked in bounded chunks (identical chunks hit
-# the direct-check cache); a grouped secret straddling a chunk
-# boundary inside a >128-group run is a residual.
+# the direct-check cache); round 8 raised the cap 128 -> 256
+# groups, so a grouped secret straddling a chunk boundary
+# inside a >256-group run is the remaining residual.
 _GROUPED_RES = [
     # hex, whitespace separators (mixed space/tab/newline: wrapped
     # lines use a newline where other joins use a space)
     re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}"
-               r"(?:[ \t\r\n]+[0-9A-Fa-f]{2}){7,127}"
+               r"(?:[ \t\r\n]+[0-9A-Fa-f]{2}){7,255}"
                r"(?![0-9A-Fa-f])"),
     # hex, one repeated punctuation separator (optional single
     # space after it, uniform via the backreference: "73, 6b, …")
     re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}"
-               r"(?:([./_,;:-] ?)[0-9A-Fa-f]{2}"
-               r"(?:\1[0-9A-Fa-f]{2}){6,126})"
+               r"(?:( ?[./_,;|:-] ?)[0-9A-Fa-f]{2}"
+               r"(?:\1[0-9A-Fa-f]{2}){6,254})"
                r"(?![0-9A-Fa-f])"),
     # base64, 2-char groups, whitespace separators; a final 1-char
     # group covers unpadded odd-length encodings
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{2}"
-               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{2}){7,127}"
+               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{2}){7,255}"
                r"(?:[ \t\r\n]+[A-Za-z0-9+/=])?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 3-char groups, whitespace separators, final 1-2 chars
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{3}"
-               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{3}){5,127}"
+               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{3}){5,255}"
                r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{1,2})?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 2-char groups, repeated punctuation separator. The
     # group charset contains "/" (base64 content) but not the other
     # separators, so a "/" separator parse is found by backtracking.
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{2}"
-               r"(?:([./_,;:-] ?)[A-Za-z0-9+/=]{2}"
-               r"(?:\1[A-Za-z0-9+/=]{2}){6,126})"
+               r"(?:( ?[./_,;|:-] ?)[A-Za-z0-9+/=]{2}"
+               r"(?:\1[A-Za-z0-9+/=]{2}){6,254})"
                r"(?:\1[A-Za-z0-9+/=])?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 3-char groups, repeated punctuation separator
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{3}"
-               r"(?:([./_,;:-] ?)[A-Za-z0-9+/=]{3}"
-               r"(?:\1[A-Za-z0-9+/=]{3}){4,126})"
+               r"(?:( ?[./_,;|:-] ?)[A-Za-z0-9+/=]{3}"
+               r"(?:\1[A-Za-z0-9+/=]{3}){4,254})"
                r"(?:\1[A-Za-z0-9+/=]{1,2})?"
                r"(?![A-Za-z0-9+/=])"),
 ]
@@ -1016,17 +1083,22 @@ def _grouped_candidates(text: str):
             span = (m.start(), m.end())
             if span in by_span:
                 continue
+            # Punctuation patterns capture their (uniform)
+            # separator, which may carry spaces (" | ", " : ");
+            # whitespace patterns have no capture.
+            sep_len = len(m.group(1)) if m.groups() and m.group(1) \
+                else None
             groups, i = [], m.start()
             while i < m.end():
                 gend = min(i + size, m.end())
                 groups.append((i, gend, text[i:gend]))
                 i = gend
-                if i < m.end() and text[i] in " \t\r\n":
+                if i >= m.end():
+                    break
+                if sep_len is not None:
+                    i += sep_len
+                else:  # whitespace separator, variable length
                     while i < m.end() and text[i] in " \t\r\n":
-                        i += 1
-                elif i < m.end():  # punctuation separator
-                    i += 1
-                    if i < m.end() and text[i] == " ":
                         i += 1
             if len(groups) >= 6:
                 by_span[span] = groups
@@ -1293,6 +1365,11 @@ def _encoded_candidates(text: str, include_grouped: bool = True):
             joined = re.sub(r"[./-]", "", m.group(0))
             if 20 <= len(joined) <= 100_000:
                 yield joined
+    if any(c in text for c in ",;:|"):
+        for m in _PUNCT_BLOB_RE.finditer(text):
+            joined = re.sub(r"[,;:| \n]", "", m.group(0))
+            if 20 <= len(joined) <= 100_000:
+                yield joined
     if include_grouped:
         for _s, _e, groups in _grouped_candidates(text):
             joined = "".join(g[2] for g in groups)
@@ -1388,7 +1465,7 @@ def _redact_encoded_blobs(text: str) -> str:
         r"(?:[ \t][A-Za-z0-9+/=_-]{2,8})?(?![A-Za-z0-9+/=_-])",
         grouped_check, text)
     text = re.sub(
-        r"(?<![0-9A-Fa-f:])(?:[0-9a-fA-F]{2}:){7,63}[0-9a-fA-F]{2}"
+        r"(?<![0-9A-Fa-f:])(?:[0-9a-fA-F]{2}:){7,255}[0-9a-fA-F]{2}"
         r"(?![0-9A-Fa-f:])",
         lambda m: ("[REDACTED_ENCODED_SECRET]"
                    if check(m.group(0).replace(":", ""))
@@ -1397,6 +1474,11 @@ def _redact_encoded_blobs(text: str) -> str:
     text = _SEP_BLOB_RE.sub(
         lambda m: "[REDACTED_ENCODED_SECRET]"
         if check(re.sub(r"[./-]", "", m.group(0))) else m.group(0), text)
+    # ,;:|-joined chunks, same decode verification (round 8).
+    text = _PUNCT_BLOB_RE.sub(
+        lambda m: "[REDACTED_ENCODED_SECRET]"
+        if check(re.sub(r"[,;:| \n]", "", m.group(0)))
+        else m.group(0), text)
     return _BLOB_RE.sub(
         lambda m: "[REDACTED_ENCODED_SECRET]" if check(m.group(0))
         else m.group(0), text)
@@ -1411,7 +1493,8 @@ def _redact_reversed(text: str) -> str:
     lowered = rev.lower()
     spans = []
     for idx in (0, 2, 3, 4, 5, 6, 7, 8, 9, 10,
-                20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32):
+                20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+                48, 49):
         pat, repl = SECRET_PATTERNS[idx]
         if not _pattern_applies(_PATTERN_NEEDLES[idx], lowered):
             continue
@@ -1587,6 +1670,16 @@ def redact(text: str) -> str:
     # decode it, leaving the head/tail groups behind.
     out = _redact_encoded_blobs(out)
     lowered = out.lower()
+    # Round-8 grouped provider patterns (last two) run first:
+    # they are appended to keep pattern indices stable, but the
+    # 13+-digit pattern would otherwise shred an all-digit
+    # grouped body ("hf_1234.5678.9012.3456.7890") before the
+    # provider pattern could match it whole, leaving the head
+    # chunk behind. The main loop below re-runs them as no-ops.
+    for idx in (len(SECRET_PATTERNS) - 2, len(SECRET_PATTERNS) - 1):
+        pat, repl = SECRET_PATTERNS[idx]
+        if _pattern_applies(_PATTERN_NEEDLES[idx], lowered):
+            out = pat.sub(repl, out)
     for (pat, repl), needles in zip(SECRET_PATTERNS, _PATTERN_NEEDLES):
         if _pattern_applies(needles, lowered):
             out = pat.sub(repl, out)
@@ -1609,7 +1702,7 @@ def _injection_in_decoded(raw: bytes, _depth: int = 0,
                           _seen: dict | None = None) -> list[str]:
     """Injection hits inside one decoding, recursing into nested
     encodings (double-base64, base64(hex), ROT13(base64) — round 5;
-    depth 8 + node budget — rounds 6-7) with the same bounds as
+    depth 12 + node budget — rounds 6-8) with the same bounds as
     _decoded_is_secret."""
     try:
         decoded = raw.decode("utf-8")
@@ -1619,7 +1712,7 @@ def _injection_in_decoded(raw: bytes, _depth: int = 0,
         except UnicodeDecodeError:
             return []
     found = _scan_squashed(_squash(_decode_layers(decoded)))
-    if found or _depth >= 8 or len(decoded) < 20:
+    if found or _depth >= 12 or len(decoded) < 20:
         return found
     if _budget is None:
         _budget = [192]

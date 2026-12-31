@@ -64,3 +64,18 @@ redacted and refused.
   non-uniform whitespace-joined trailing letters chunks beyond
   the first.
   Demo video not re-recorded for round 7.
+- [x] Round-8 hardening done 2026-12-31 (106 local tests
+  passing; colon/semicolon/pipe-chunked `sk` bodies, grouped
+  provider bodies `hf_` and friends, comma-space/newline `sk`
+  heads and chunk separators, pipe/spaced-punctuation grouped
+  encoding, punct-joined encoded chunks, nesting depth cap 12,
+  grouped-encoding cap 256 groups; poisoned doc still 9 hints).
+  **Redeployed** — live Sprite runs this round-8 build,
+  re-verified live 2026-12-31 (root 200, box-connector source,
+  9 hints, no safe_text, send_email refused, proof
+  secret_shaped_names empty, chain_valid=true). Known
+  residuals: 14+-layer
+  nesting, unmarked split/reversed values, grouped secret
+  straddling a >256-group chunk boundary, non-uniform
+  whitespace-joined trailing letters chunks beyond the first.
+  Demo video not re-recorded for round 8.

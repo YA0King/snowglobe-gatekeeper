@@ -59,3 +59,19 @@ unmarked split/reversed values, non-uniform whitespace-joined
 trailing letters chunks beyond the first) are pinned in the
 test suite.
 This note is a local draft update, not part of the posted text.
+
+An eighth round followed on 2026-12-31 (106 local tests passing,
+including benign controls; poisoned doc still 9 hints) covering
+colon/semicolon/pipe-chunked key bodies, grouped provider bodies
+(`hf_` and friends), comma-space/newline key heads and chunk
+separators, pipe/spaced-punctuation grouped encoding,
+punct-joined encoded chunks, deeper nesting and a larger
+grouped-encoding cap. It is **redeployed** — the live Sprite
+runs this round-8 build, re-verified live 2026-12-31
+(box-connector source, 9 hints, no safe_text, send_email
+refused, chain_valid=true). Known residuals (14+-layer nesting,
+unmarked split/reversed values, a grouped secret straddling a
+>256-group chunk boundary, non-uniform whitespace-joined
+trailing letters chunks beyond the first) are pinned in the
+test suite.
+This note is a local draft update, not part of the posted text.
