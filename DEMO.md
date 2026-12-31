@@ -39,3 +39,5 @@ Click **Prove no key here**: env var names listed, zero secret-shaped.
 "It can't leak what it never held. Snowglobe Gatekeeper, on Sprites."
 
 Round-9 hardening (111 local tests, 2026-12-31) redeployed; live acceptance 11/11. Residuals: 22+ nesting layers, >1024-group straddle, unmarked split/reversed.
+
+Round-10 hardening (125 local tests, 2027-01-01) is redeployed to the live Sprite (acceptance 11/11). Residuals: 26+ nesting layers, >2048-group straddle, unmarked split/reversed.

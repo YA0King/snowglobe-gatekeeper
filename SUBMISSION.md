@@ -81,3 +81,5 @@ redacted and refused.
   Demo video not re-recorded for round 8.
 
 Round-9 hardening (111 local tests, 2026-12-31) redeployed; live acceptance 11/11. Residuals: 22+ nesting layers, >1024-group straddle, unmarked split/reversed.
+
+Round-10 hardening (125 local tests, 2027-01-01) **redeployed** to the live Sprite, acceptance 11/11. Fixes: label-separator/YAML/Chinese-bracket values, webhook URLs and modern provider prefixes, doubled/quoted label separators, X-Amz/X-Goog signed-URL params, audit secret-name normalization (homoglyph/fullwidth/spaced keys), unrestricted-persona injection, summary fragment verb, glued-prefix direct check, needle-prefilter perf; nesting depth cap 24, grouped cap 2048. Residuals: 26+ nesting layers, >2048-group straddle, unmarked split/reversed, non-uniform trailing chunks.

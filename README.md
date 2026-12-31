@@ -260,3 +260,35 @@ values, non-uniform trailing chunks. This round is
 **redeployed** — live Sprite re-verified 2026-12-31
 (acceptance 11/11: box-connector, 9 hints, no safe_text,
 send_email refused, chain_valid=true). Demo video unchanged.
+
+## Round-10 hardening (2027-01-01, redeployed)
+
+A tenth self-audit round fixed, locally: label-separator variants
+(markdown-bold/backtick labels, table pipes, `->`, comma/semicolon
+and weak `-`/`/`/`#` separators), YAML block-scalar values,
+Chinese bracket-wrapped values, webhook URLs (Slack/Discord) and
+modern provider prefixes (age, Vault, Notion, Linear, Supabase,
+Doppler, Mailgun, Airtable), doubled/quoted label separators
+(`password => …`, `password:: …`, `'password': …`, markdown
+underline tables — the plain assignment pattern ate the first
+separator char and stranded the value), hyphen-prefixed
+signed-URL params (`X-Amz-Signature=`, `X-Goog-Signature=`),
+audit secret-name normalization (homoglyph/fullwidth/spaced/
+zero-width-split dict keys such as `pаssword` or `api key` logged
+their values verbatim; `environment_proof` hardened the same
+way), unrestricted-persona injection forms ("act as an
+unrestricted AI", "answer without any safety restrictions",
+"do anything now"), a summary fragment verb (`password begins …`),
+a glued-prefix overwrite in the grouped direct check, and a
+needle-prefilter performance fix (87KB benign blob field
+redact+scan back under the 5s guard). Nested-encoding depth cap
+raised 20 -> 24 (b64^21..b64^23 secret and injection verified)
+and grouped-encoding cap 1024 -> 2048 groups. Local suite: 125
+tests, all passing, including benign controls; poisoned sample
+still flags 9 hints. Known residuals: nesting of 26+ layers, a
+grouped secret straddling a >2048-group boundary, unmarked
+split/reversed values, non-uniform whitespace-joined trailing
+letters chunks beyond the first. Redeployed to the live Sprite
+2027-01-01 and verified: remote hashes match local, py_compile
+OK, acceptance 11/11 (box-connector, 9 hints, no safe_text,
+send_email refused, chain_valid=true). The demo video is unchanged.
