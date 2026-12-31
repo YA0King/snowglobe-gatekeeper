@@ -401,3 +401,27 @@ limited, not rotated). This round is redeployed on the live
 Sprite (169 tests, acceptance 11/11: box-connector, 9 hints,
 no safe_text, send_email refused, chain_valid=true); it does
 not claim the project is vulnerability-free.
+
+Round-14 hardening (180 tests, 2027-01-01) is redeployed —
+the live demo runs round-14 (acceptance 11/11). Fixes: pure-blob peeling past the 600k candidate
+cap (b64^35 secret / b64^32 injection leaked whole), overlapping
+grouped windows (70001-group window, 8192-group overlap, regex cap
+250001 groups; straddling secret tail leaked), join-operator split
+halves ("combine A with B", "concat(A, B)", "A+B") and reversed
+halves, Mock search verified bound 2000 -> 10000 candidates + 2M
+verified chars, audit-log rotation at 1MB to one archive generation
+(chain verified across archive+current), ascii85/base85/ROT47
+encodings, UTF-16/single-byte-XOR readings, "sk-" flood ReDoS
+(~15.5s -> ~0.4s at 60k chars), embedded tool-call JSON /
+markdown-image exfiltration / HTML-comment instruction / fake
+<system> tag scan hints. Live acceptance 11/11: box-connector, poisoned sample still
+9 hints, no safe_text, send_email refused, chain_valid=true.
+Residuals: nesting mixed with prose past the candidate cap (only
+pure-blob tokens peel; scan tokens >8M), grouped runs past 250001
+groups or a >8192-group span crossing a window boundary, bare
+unmarked split with no join operator, Mock search hit after 10000
+raw-only candidates or 2M verified chars, audit history older than
+one archive generation dropped (archive head-truncation
+unverifiable), XOR past 8k bytes or with no known prefix/space
+mode, ascii85/base85/ROT47 tokens past 4096 chars or all-blob-
+charset. This does not claim the project is vulnerability-free.

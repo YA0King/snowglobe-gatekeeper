@@ -568,12 +568,14 @@ class MockBoxClient:
         # a query match in its redacted form implies every
         # space-separated chunk of the query already occurs in
         # the raw field. Only candidates pay redact(); the scan
-        # itself is C substring search. Bounds that remain: at
-        # most 100k files / 20M chars prefiltered and 2000
-        # candidates redact-verified per query (a query matching
-        # raw text in >2000 files whose redacted form never
-        # matches — e.g. probing a planted secret across many
-        # files — can still miss a later genuine hit).
+        # itself is C substring search. Round 14: the verified
+        # bound is now 10000 candidates AND 2M verified chars
+        # (was a flat 2000 candidates, so 2001 tiny raw-only
+        # matches hid a later genuine hit; the char budget is
+        # what bounds redact() cost on large files). Remaining
+        # bounds: 100k files / 20M chars prefiltered; a genuine
+        # hit after 10000 raw-only candidates or 2M verified
+        # chars can still be missed.
         chunks = [c for c in q.split(" ") if c] or [q]
 
         def candidate(field: str) -> bool:
@@ -583,10 +585,12 @@ class MockBoxClient:
 
         hits = []
         scanned_files = scanned_chars = verified = 0
+        verified_chars = 0
         for fid, text in self._files.items():
             if len(hits) >= limit or scanned_files >= 100_000 \
                     or scanned_chars >= 20_000_000 \
-                    or verified >= 2000:
+                    or verified >= 10_000 \
+                    or verified_chars >= 2_000_000:
                 break
             scanned_files += 1
             if not isinstance(text, str):
@@ -599,6 +603,7 @@ class MockBoxClient:
             if not (candidate(name) or candidate(text)):
                 continue
             verified += 1
+            verified_chars += len(name) + len(text)
             if q in _strip_markers(redact(name)).casefold() or \
                     q in _strip_markers(redact(text)).casefold():
                 hits.append({"type": "file", "id": fid,

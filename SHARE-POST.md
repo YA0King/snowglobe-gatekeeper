@@ -85,3 +85,27 @@ This note is a local draft update, not part of the posted text.
 Round-12 hardening (157 tests, 2027-01-01) is **redeployed to the live demo** (live acceptance: box-connector source, 9 hints, no safe_text, send_email refused, chain_valid=true). Fixes: quoted-concat/continuation/template split secrets, fragment assignments, new injection phrasings + trigger-gate audit, nesting cap 40 / grouped cap 65536 / split-half distance cap removed, _clean budget + hostile __str__ + key collisions + deep cross-split, ISO-2022-JP/KR + EUC-JP + Big5 + benign EUC-KR + CP1251/KOI8-R decode, gateway %-host/encoded-control rejection, Mock search filename match + early stop + scan cap, sanitize cross-field split halves, get_client exception fallback, auth-throttle bounds. Residuals: 32+ nesting layers (past the 200k document cap), >65536-group straddle, unmarked split/reversed, Mock search past 2000 files, summarize ~6s at 4000 sentences.
 
 Round-13 hardening (169 tests, 2027-01-01) is redeployed — the live demo runs round-13 (acceptance 11/11). Fixes: candidate cap 600k, grouped cap 70001, split-marker spellings + label two-token values, Mock search prefilter past 2000 files, summarize ~6s -> ~3s at 4000 sentences, affine/reversed+shifted compositions, BEGIN PRIVATE KEY flood, gateway JSON bombs, proof caching, /api rate limit. Residuals: 36+ nesting layers, >70001-group straddle, unmarked split/reversed, Mock search candidate cap, audit-log growth under flood.
+
+Round-14 hardening (180 tests, 2027-01-01) is redeployed —
+the live demo runs round-14 (acceptance 11/11). Fixes: pure-blob peeling past the 600k candidate
+cap (b64^35 secret / b64^32 injection leaked whole), overlapping
+grouped windows (70001-group window, 8192-group overlap, regex cap
+250001 groups; straddling secret tail leaked), join-operator split
+halves ("combine A with B", "concat(A, B)", "A+B") and reversed
+halves, Mock search verified bound 2000 -> 10000 candidates + 2M
+verified chars, audit-log rotation at 1MB to one archive generation
+(chain verified across archive+current), ascii85/base85/ROT47
+encodings, UTF-16/single-byte-XOR readings, "sk-" flood ReDoS
+(~15.5s -> ~0.4s at 60k chars), embedded tool-call JSON /
+markdown-image exfiltration / HTML-comment instruction / fake
+<system> tag scan hints. Live acceptance 11/11: box-connector, poisoned sample still
+9 hints, no safe_text, send_email refused, chain_valid=true.
+Residuals: nesting mixed with prose past the candidate cap (only
+pure-blob tokens peel; scan tokens >8M), grouped runs past 250001
+groups or a >8192-group span crossing a window boundary, bare
+unmarked split with no join operator, Mock search hit after 10000
+raw-only candidates or 2M verified chars, audit history older than
+one archive generation dropped (archive head-truncation
+unverifiable), XOR past 8k bytes or with no known prefix/space
+mode, ascii85/base85/ROT47 tokens past 4096 chars or all-blob-
+charset. This does not claim the project is vulnerability-free.

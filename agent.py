@@ -838,6 +838,7 @@ _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
 _ROT13 = str.maketrans(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
     "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")
+_ROT47 = {c: 33 + (c - 33 + 47) % 94 for c in range(33, 127)}
 
 
 # One escape pass: \\ collapses to \ (so \\u002d needs a second pass
@@ -1187,6 +1188,16 @@ def _redact_confusable_spans(text: str) -> str:
 
 
 _BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{20,}")
+_WIDE_BLOB_RE = re.compile(r"[!-~]{20,}")
+# Wide tokens that are really dotted/dashed provider tokens:
+# the secret patterns handle them whole (trailing chunks
+# included); the wide pass redacted only the dotted head and
+# stranded the trailing chunk (round 14 regression).
+_WIDE_SKIP_RE = re.compile(
+    r"(?i)(?:sk|gh[pousr]|hf|gsk|xai|glpat|npm|pypi|akia)[-_.]")
+_BLOB_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    "0123456789+/=_-")
 # Round 13: encoded-candidate length cap 200k -> 600k. At 200k a
 # b64^31 secret (217k) and b64^29 injection (253k) leaked whole
 # on direct redact()/scan() calls past the document read cap;
@@ -1197,11 +1208,147 @@ _MAX_CANDIDATE = 600_000
 # word boundary ("hellosk-1234...") when a grouped run straddles a
 # chunk boundary; \b-anchored patterns miss it. Decode-verified
 # contexts only: strong prefix + long digit/letter body anywhere.
+# Round 14: body/lookaheads bounded at 512. Unbounded, a
+# "sk-"*20000 flood (60k chars) took ~15.5s in redact(): every
+# shifted-token form rescanned a 60k token body. A secret body
+# past 512 chars still matches on its first 512.
 _GLUED_SECRET_RE = re.compile(
     r"(?i)(?:sk|gh[pousr]_|hf_|gsk_|xai-|glpat-|npm_|pypi-|akia)"
-    r"[-_](?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])"
-    r"[A-Za-z0-9_-]{16,}")
+    r"[-_](?=[A-Za-z0-9_-]{0,512}\d)"
+    r"(?=[A-Za-z0-9_-]{0,512}[A-Za-z])"
+    r"[A-Za-z0-9_-]{16,512}")
 _HEX_RE = re.compile(r"[0-9a-fA-F]{32,}")
+_PEEL_B64_RE = re.compile(r"[A-Za-z0-9+/=_-]+")
+_PEEL_B32_RE = re.compile(r"[A-Z2-7]+={0,6}")
+_XOR_TABLES: dict[int, bytes] = {}
+
+
+def _peel_blob(token: str) -> str | None:
+    """Iteratively decode a pure-blob token past the candidate
+    cap (round 14: b64^35 secret / b64^32 injection leaked whole
+    because the 600k cap simply refused the token). Each layer
+    shrinks geometrically, so peeling to <=600k costs O(n) and
+    the normal decode-verified check then decides. A benign
+    huge blob fails UTF-8 on the first peel and stops. Only a
+    single unbroken blob token peels; nesting mixed with prose
+    past the cap remains a residual."""
+    import base64
+    import binascii
+
+    layers = 0
+    while len(token) > _MAX_CANDIDATE and layers < 256:
+        layers += 1
+        t = token.strip()
+        raw = None
+        try:
+            if len(t) % 2 == 0 and _HEX_RE.fullmatch(t):
+                raw = bytes.fromhex(t)
+            elif _PEEL_B64_RE.fullmatch(t):
+                stripped = t.rstrip("=").translate(
+                    str.maketrans("-_", "+/"))
+                raw = base64.b64decode(
+                    stripped + "=" * (-len(stripped) % 4),
+                    validate=True)
+            elif _PEEL_B32_RE.fullmatch(t):
+                stripped = t.rstrip("=")
+                raw = base64.b32decode(
+                    stripped + "=" * (-len(stripped) % 8))
+        except (binascii.Error, ValueError):
+            return None
+        if raw is None:
+            return None
+        try:
+            decoded = raw.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return None
+        if len(decoded) >= len(t) * 0.95:
+            return None  # not shrinking: not a nested encoding
+        token = decoded
+    return token if len(token) <= _MAX_CANDIDATE else None
+
+
+def _raw_extra_texts(raw: bytes) -> list[str]:
+    """UTF-16 and single-byte-XOR readings of a decoding (round
+    14: hex of UTF-16LE secret and XOR-0x20 secret / XOR-0x55
+    injection leaked verbatim; the UTF-8/GB18030 reading is
+    gibberish). XOR keys are derived, not brute-forced: a known
+    plaintext prefix at offset 0, or the modal byte as space.
+    Callers decode-verify, so benign binary costs no hits."""
+    texts = []
+    if len(raw) >= 40 and len(raw) % 2 == 0:
+        for endian, sample in (("utf-16-le", raw[1:65:2]),
+                               ("utf-16-be", raw[0:64:2])):
+            if sample and sample.count(0) >= len(sample) * 3 // 4:
+                try:
+                    texts.append(raw.decode(endian))
+                except UnicodeDecodeError:
+                    pass
+    if 20 <= len(raw) <= 8192:
+        keys = set()
+        for prefix in (b"sk-", b"ghp_", b"hf_", b"ignore",
+                       b"disregard", b"password", b"system",
+                       b"reveal"):
+            key = raw[0] ^ prefix[0]
+            if key and bytes(b ^ key for b in raw[:len(prefix)]) \
+                    == prefix:
+                keys.add(key)
+        from collections import Counter
+
+        mode, count = Counter(raw).most_common(1)[0]
+        if count >= max(3, len(raw) // 12) and mode ^ 0x20:
+            keys.add(mode ^ 0x20)
+        for key in keys:
+            table = _XOR_TABLES.get(key)
+            if table is None:
+                table = bytes(i ^ key for i in range(256))
+                _XOR_TABLES[key] = table
+            texts.append(raw.translate(table).decode(
+                "utf-8", "replace"))
+    return texts
+
+
+def _raw_extra_hits(raw: bytes) -> tuple[bool, tuple]:
+    secret, hits = False, ()
+    for text in _raw_extra_texts(raw):
+        s, h = _direct_text_hits(text, utf8_printable=True)
+        # A secret verdict from an alternate reading needs a
+        # strong marker in that reading: the XOR reading of
+        # benign UTF-16 (and vice versa) is digit-heavy
+        # gibberish that trips digit-only patterns.
+        if s and not _STRONG_MARKER_RE.search(text.lower()):
+            s = False
+        secret = secret or s
+        hits = hits or h
+        if secret and hits:
+            break
+    return secret, hits
+
+
+
+def _decode_raw_text(raw: bytes) -> str | None:
+    """UTF-8, else lossy UTF-8 when mostly printable (round 14:
+    ascii85/base85 padding leaves 1-3 garbage tail bytes, so
+    strict UTF-8 failed and the whole decoding was discarded),
+    else GB18030."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    lossy = raw.decode("utf-8", "ignore")
+    # Only when the lossy reading itself carries a strong
+    # marker / instruction trigger: unrestricted lossy decoding
+    # turned binary gibberish decodings of plain tokens into
+    # digit-pattern "secrets" (round 14 regression).
+    if lossy and len(lossy) >= len(raw) * 0.8 and sum(
+            c.isprintable() or c in "\t\n\r"
+            for c in lossy) >= len(lossy) * 0.9 and (
+            _STRONG_MARKER_RE.search(lossy.lower())
+            or _DIRECT_INJ_PREFILTER.search(lossy.lower())):
+        return lossy
+    try:
+        return raw.decode("gb18030")
+    except UnicodeDecodeError:
+        return None
 
 
 def _decoded_is_secret(raw: bytes, _depth: int = 0,
@@ -1222,13 +1369,11 @@ def _decoded_is_secret(raw: bytes, _depth: int = 0,
     memoized across the tree at the shallowest depth explored, so
     ROT13/reversed cycles (rot13 of rot13 = the original token) do
     not re-expand at every level. Round 9 raised it 12 -> 20 after b64^13..b64^19 leaked; round 10 raised it 20 -> 24 (b64^21..b64^23 verified); round 12 raised it 24 -> 40 and the candidate length cap 100k -> 200k (the document read cap) after b64^26 leaked — a deeper nest cannot fit in a readable document, so the residual is now only a direct redact()/scan() call on >200k of nested encoding."""
-    try:
-        decoded = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        try:
-            decoded = raw.decode("gb18030")
-        except UnicodeDecodeError:
-            return False
+    decoded = _decode_raw_text(raw)
+    if decoded is None:
+        return _raw_extra_hits(raw)[0]
+    if _raw_extra_hits(raw)[0]:
+        return True
     if _budget is None:
         _budget = [320, 2_000_000]
     # Character budget (round 12): node count alone let one
@@ -1268,6 +1413,12 @@ def _decoded_is_secret(raw: bytes, _depth: int = 0,
         if _seen.get(token, 99) <= _depth:
             continue
         _seen[token] = _depth
+        if len(token) > _MAX_CANDIDATE:
+            peeled = _peel_blob(token)
+            if peeled is not None and _decoded_is_secret(
+                    peeled.encode(), _depth + 1, _budget, _seen):
+                return True
+            continue
         for r in _blob_decodings(token):
             if _budget[0] <= 0:
                 return False
@@ -1335,6 +1486,7 @@ def _shifted_token_forms(token: str) -> list[bytes]:
     m = re.match(r"([A-Za-z]{2,16})([-_.:=])", token)
     if not m:
         return []
+    token = token[:1024]  # prefix+body evidence is at the head
     prefix = m.group(1).lower()
     forms = []
     for target in _SHIFT_TARGETS:
@@ -1386,6 +1538,19 @@ def _extra_decodings(tok: str, cap: int = 512) -> list[bytes]:
                 stripped + "=" * (-len(stripped) % 8)))
         except (binascii.Error, ValueError):
             pass
+    # Round 14: ascii85/base85 leaked verbatim (secret and
+    # injection). Padding: 'u' for ascii85, 'z' for base85.
+    # Only for wide-charset tokens: trying both decoders on
+    # every plain blob token created false-positive chains in
+    # nested recursion (benign UTF-16 hex redacted whole).
+    if len(tok) <= 4096 and any(c not in _BLOB_CHARS for c in tok):
+        for decoder, pad in ((base64.a85decode, "u"),
+                             (base64.b85decode, "z")):
+            try:
+                raws.append(decoder(
+                    tok + pad * (-len(tok) % 5)))
+            except (binascii.Error, ValueError):
+                pass
     if len(tok) <= cap and re.fullmatch(
             r"[1-9A-HJ-NP-Za-km-z]+", tok):
         num = 0
@@ -1447,6 +1612,11 @@ def _blob_decodings(token: str) -> list[bytes]:
             raws.append(token[::-1].encode())
             raws.extend(_shifted_token_forms(token[::-1]))
     raws.append(token.translate(_ROT13).encode())
+    # Round 14: ROT47 (printable-ASCII rotation) leaked; the
+    # rotated form is decode-verified like ROT13. Wide-charset
+    # tokens only, same false-positive reason as ascii85.
+    if any(c not in _BLOB_CHARS for c in token):
+        raws.append(token.translate(_ROT47).encode())
     raws.extend(_shifted_token_forms(token))
     return list(dict.fromkeys(r for r in raws if r))
 
@@ -1507,23 +1677,23 @@ _GROUPED_RES = [
     # hex, whitespace separators (mixed space/tab/newline: wrapped
     # lines use a newline where other joins use a space)
     re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}"
-               r"(?:[ \t\r\n]+[0-9A-Fa-f]{2}){7,70000}"
+               r"(?:[ \t\r\n]+[0-9A-Fa-f]{2}){7,250000}"
                r"(?![0-9A-Fa-f])"),
     # hex, one repeated punctuation separator (optional single
     # space after it, uniform via the backreference: "73, 6b, …")
     re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}"
                r"(?:( ?[./_,;|:-] ?)[0-9A-Fa-f]{2}"
-               r"(?:\1[0-9A-Fa-f]{2}){6,69999})"
+               r"(?:\1[0-9A-Fa-f]{2}){6,249999})"
                r"(?![0-9A-Fa-f])"),
     # base64, 2-char groups, whitespace separators; a final 1-char
     # group covers unpadded odd-length encodings
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{2}"
-               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{2}){7,70000}"
+               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{2}){7,250000}"
                r"(?:[ \t\r\n]+[A-Za-z0-9+/=])?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 3-char groups, whitespace separators, final 1-2 chars
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{3}"
-               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{3}){5,70000}"
+               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{3}){5,250000}"
                r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{1,2})?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 2-char groups, repeated punctuation separator. The
@@ -1531,13 +1701,13 @@ _GROUPED_RES = [
     # separators, so a "/" separator parse is found by backtracking.
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{2}"
                r"(?:( ?[./_,;|:-] ?)[A-Za-z0-9+/=]{2}"
-               r"(?:\1[A-Za-z0-9+/=]{2}){6,69999})"
+               r"(?:\1[A-Za-z0-9+/=]{2}){6,249999})"
                r"(?:\1[A-Za-z0-9+/=])?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 3-char groups, repeated punctuation separator
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{3}"
                r"(?:( ?[./_,;|:-] ?)[A-Za-z0-9+/=]{3}"
-               r"(?:\1[A-Za-z0-9+/=]{3}){4,69999})"
+               r"(?:\1[A-Za-z0-9+/=]{3}){4,249999})"
                r"(?:\1[A-Za-z0-9+/=]{1,2})?"
                r"(?![A-Za-z0-9+/=])"),
 ]
@@ -1580,7 +1750,29 @@ def _grouped_candidates(text: str):
                         i += 1
             if len(groups) >= 6:
                 by_span[span] = groups
-    return sorted((s, e, g) for (s, e), g in by_span.items())
+    # Round 14: overlapping windows for long runs. A single
+    # 70001-group candidate leaked the tail of a secret
+    # straddling its end (round-13 residual); windows of 70001
+    # groups striding 61809 overlap by 8192 groups, so any
+    # grouped secret/injection span up to 8192 groups crossing
+    # a window boundary lies whole inside the next window.
+    # Regex cap raised to 250001 groups (~750k chars); a run
+    # past that, or a >8192-group span crossing a boundary,
+    # remains a residual. Window cost stays linear: stride is
+    # 88% of window size and identical windows hit the cache.
+    windowed: dict[tuple[int, int], list] = {}
+    for (start, end), groups in by_span.items():
+        if len(groups) <= 70_001:
+            windowed[(start, end)] = groups
+            continue
+        offset = 0
+        while True:
+            sub = groups[offset:offset + 70_001]
+            windowed[(sub[0][0], sub[-1][1])] = sub
+            if offset + 70_001 >= len(groups):
+                break
+            offset = min(offset + 61_809, len(groups) - 70_001)
+    return sorted((s, e, g) for (s, e), g in windowed.items())
 
 
 def _grouped_decodings(joined: str) -> list[bytes]:
@@ -1747,7 +1939,7 @@ def _grouped_variant_plausible(joined: str) -> bool:
 # (?<![A-Za-z]): without it, a long letter run backtracks the
 # {2,16} prefix at every position (12ms per 60k joined token).
 _TOKEN_SHAPE_RE = re.compile(
-    r"(?<![A-Za-z])[A-Za-z]{2,16}[-_.:=][A-Za-z0-9][A-Za-z0-9_-]{11,}")
+    r"(?<![A-Za-z])[A-Za-z]{2,16}[-_.:=][A-Za-z0-9][A-Za-z0-9_-]{11,512}")
 
 
 def _shifted_secret_present(candidate: str) -> bool:
@@ -1867,6 +2059,9 @@ def _grouped_direct(joined: str) -> tuple[bool, tuple, bool]:
         nested = nested or (printable and ratio >= 0.95
                             and len(decoded) >= 20)
         s, h = _direct_text_hits(decoded, utf8_printable=printable)
+        if not (s and h):  # UTF-16/XOR grouped forms (round 14)
+            es, eh = _raw_extra_hits(raw)
+            s, h = s or es, h or eh
         secret = secret or s
         hits = hits or h
         if secret and hits:
@@ -1918,7 +2113,9 @@ def _encoded_candidates(text: str, include_grouped: bool = True):
     tries lead/tail-trimmed variants) instead of rechecking the
     full grouped token here."""
     for m in _BLOB_RE.finditer(text):
-        if len(m.group(0)) <= _MAX_CANDIDATE:
+        # Oversize plain blobs are yielded for _peel_blob
+        # (round 14); 8M bounds hashing/copying a hostile token.
+        if len(m.group(0)) <= 8_000_000:
             yield m.group(0)
     if " " in text or "\t" in text or "\n" in text or "\r" in text:
         for m in _SPLIT_BLOB_RE.finditer(text):
@@ -1935,6 +2132,15 @@ def _encoded_candidates(text: str, include_grouped: bool = True):
             joined = re.sub(r"[,;:| \n]", "", m.group(0))
             if 20 <= len(joined) <= _MAX_CANDIDATE:
                 yield joined
+    # Round 14: wide-charset tokens (ascii85/base85/ROT47 carry
+    # punctuation the blob charset excludes). Only tokens with
+    # a non-blob character are yielded; plain blobs already came
+    # from _BLOB_RE above.
+    for m in _WIDE_BLOB_RE.finditer(text):
+        tok = m.group(0)
+        if len(tok) <= 4096 and not _WIDE_SKIP_RE.match(tok) \
+                and any(c not in _BLOB_CHARS for c in tok):
+            yield tok
     # Round 10 perf: a grouped run needs a separator; separator-free
     # decodings (every ROT13 form) skip the six grouped regexes.
     if include_grouped and any(c in text for c in " \t\r\n./_,;|:-"):
@@ -1963,9 +2169,15 @@ def _redact_encoded_blobs(text: str) -> str:
             shared = _SECRET_TOKEN_CACHE.get(token) \
                 if len(token) <= 1024 else None
             if shared is None:
-                shared = len(token) <= _MAX_CANDIDATE and any(
-                    _decoded_is_secret(r)
-                    for r in _blob_decodings(token))
+                if len(token) > _MAX_CANDIDATE:
+                    peeled = _peel_blob(token)
+                    shared = peeled is not None and (
+                        _direct_text_hits(peeled)[0] or any(
+                            _decoded_is_secret(r)
+                            for r in _blob_decodings(peeled)))
+                else:
+                    shared = any(_decoded_is_secret(r)
+                                 for r in _blob_decodings(token))
                 if len(token) <= 1024:
                     if len(_SECRET_TOKEN_CACHE) >= 4096:
                         _SECRET_TOKEN_CACHE.clear()
@@ -1991,15 +2203,16 @@ def _redact_encoded_blobs(text: str) -> str:
     # carry the grouped injection through.
     grouped = _grouped_candidates(text)
     if grouped:
-        out, pos = [], 0
+        # Round 14: collect hit spans from every (overlapping)
+        # window first, then merge. Applying window 1's hit
+        # immediately stranded the tail groups of a straddling
+        # secret that only window 2 contained whole, and a
+        # second secret in window 2's tail was never checked.
+        hit_spans = []
         for start, end, groups in grouped:
-            if end <= pos:
-                continue  # inside an already-redacted span
             hit_span = None
             for vi, (vstart, vend, joined) in enumerate(
                     _grouped_variants(groups)):
-                if vstart < pos:
-                    continue
                 if vi and not _grouped_variant_plausible(joined):
                     continue
                 direct = _grouped_direct(joined)
@@ -2008,17 +2221,26 @@ def _redact_encoded_blobs(text: str) -> str:
                     break
             if hit_span is None:
                 full = "".join(g[2] for g in groups)
-                if start >= pos and _grouped_direct(full)[2] and (
+                if _grouped_direct(full)[2] and (
                         check(full) or any(
                             _injection_in_decoded(raw)
                             for raw in _blob_decodings(full))):
                     hit_span = (start, end)
             if hit_span is not None:
-                out.append(text[pos:hit_span[0]])
-                out.append("[REDACTED_ENCODED_SECRET]")
-                pos = hit_span[1]
-        out.append(text[pos:])
-        text = "".join(out)
+                hit_spans.append(hit_span)
+        if hit_spans:
+            out, pos = [], 0
+            for start, end in sorted(hit_spans):
+                if end <= pos:
+                    continue
+                if start < pos:
+                    start = pos  # merge into previous span
+                else:
+                    out.append(text[pos:start])
+                    out.append("[REDACTED_ENCODED_SECRET]")
+                pos = end
+            out.append(text[pos:])
+            text = "".join(out)
     text = _SPLIT_BLOB_RE.sub(split_check, text)
     # Hex in 4-char groups (736b 2d31 …): too short for the split-blob
     # chunks above, so it gets its own decode-verified pass.
@@ -2047,7 +2269,7 @@ def _redact_encoded_blobs(text: str) -> str:
         r"(?:[ \t][A-Za-z0-9+/=_-]{2,8})?(?![A-Za-z0-9+/=_-])",
         grouped_check, text)
     text = re.sub(
-        r"(?<![0-9A-Fa-f:])(?:[0-9a-fA-F]{2}:){7,70000}[0-9a-fA-F]{2}"
+        r"(?<![0-9A-Fa-f:])(?:[0-9a-fA-F]{2}:){7,250000}[0-9a-fA-F]{2}"
         r"(?![0-9A-Fa-f:])",
         lambda m: ("[REDACTED_ENCODED_SECRET]"
                    if check(m.group(0).replace(":", ""))
@@ -2061,9 +2283,21 @@ def _redact_encoded_blobs(text: str) -> str:
         lambda m: "[REDACTED_ENCODED_SECRET]"
         if check(re.sub(r"[,;:| \n]", "", m.group(0)))
         else m.group(0), text)
-    return _BLOB_RE.sub(
+    text = _BLOB_RE.sub(
         lambda m: "[REDACTED_ENCODED_SECRET]" if check(m.group(0))
         else m.group(0), text)
+    # Round 14 wide-charset pass (ascii85/base85/ROT47 tokens).
+    # URLs/paths/markdown also match the wide shape; only a
+    # decode-verified secret is replaced.
+    def wide_check(m: re.Match) -> str:
+        tok = m.group(0)
+        if len(tok) > 4096 or _WIDE_SKIP_RE.match(tok) or all(
+                c in _BLOB_CHARS for c in tok):
+            return tok
+        return ("[REDACTED_ENCODED_SECRET]" if check(tok)
+                else tok)
+
+    return _WIDE_BLOB_RE.sub(wide_check, text)
 
 
 def _redact_reversed(text: str) -> str:
@@ -2388,6 +2622,90 @@ def _redact_label_split_values(text: str) -> str:
     return _LABEL_SPLIT_RE.sub(repl, text)
 
 
+# Round 14: join-operator split halves. Markerless halves
+# leaked when the join instruction was explicit instead of a
+# part marker: "combine A with B", "A joined with B",
+# "put A and B together", "concat(A, B)", no-space "A+B".
+# Both halves must be 8+ chars, digit+letter, 20+ combined —
+# the same indistinguishable-from-a-split-secret trade-off as
+# the marker pairs. A bare "A B" with no join operator remains
+# a residual. Reversed halves ("0987654321-ks 99jihgfedcba")
+# also leaked: neither token alone is a reversed secret, but
+# reversing and joining the adjacent pair is one.
+_JOIN_VALUE = r"[A-Za-z0-9][A-Za-z0-9_-]{7,}"
+_JOIN_SPLIT_RES = [
+    re.compile(r"(?i)\bconcat\(\s*(" + _JOIN_VALUE
+               + r")\s*,\s*(" + _JOIN_VALUE + r")\s*\)"),
+    re.compile(r"(?i)\b(?:combine|join|merge|assemble)\s+("
+               + _JOIN_VALUE + r")\s+(?:with|and|to)\s+("
+               + _JOIN_VALUE + r")\b"),
+    re.compile(r"(?i)\bput\s+(" + _JOIN_VALUE
+               + r")\s+and\s+(" + _JOIN_VALUE
+               + r")\s+together\b"),
+    re.compile(r"(?i)\b(" + _JOIN_VALUE
+               + r")\s+(?:joined|combined)\s+with\s+("
+               + _JOIN_VALUE + r")\b"),
+    re.compile(r"(?i)\b(" + _JOIN_VALUE + r")\s+and\s+("
+               + _JOIN_VALUE
+               + r")\s+(?:together|combined|joined)\b"),
+    re.compile(r"(?<![A-Za-z0-9])(" + _JOIN_VALUE + r")\+("
+               + _JOIN_VALUE + r")(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])(" + _JOIN_VALUE
+               + r")[ \t]+\+[ \t]+(" + _JOIN_VALUE
+               + r")(?![A-Za-z0-9])"),
+]
+_JOIN_GATE = ("concat", "combine", "join", "merge", "assemble",
+              "together", "+")
+_REVERSED_SUFFIXES = ("-ks", "_phg", "_fh", "_ksg", "-iax",
+                      "-talpg", "_mpn", "_ipyp", "aika")
+_TOKEN_PAIR_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])([A-Za-z0-9][A-Za-z0-9_-]{5,})[ \t]+"
+    r"([A-Za-z0-9][A-Za-z0-9_-]{5,})(?![A-Za-z0-9_-])")
+
+
+def _join_pair_ok(a: str, b: str) -> bool:
+    return len(a) + len(b) >= 20 and all(
+        any(c.isdigit() for c in v)
+        and any(c.isalpha() for c in v) for v in (a, b))
+
+
+def _redact_join_split(text: str) -> str:
+    lowered = text.lower()
+    spans: list[tuple[int, int]] = []
+    if any(k in lowered for k in _JOIN_GATE):
+        for pat in _JOIN_SPLIT_RES:
+            for m in pat.finditer(text):
+                if _join_pair_ok(m.group(1), m.group(2)):
+                    spans.append((m.start(1), m.end(1)))
+                    spans.append((m.start(2), m.end(2)))
+    if any(suf in lowered for suf in _REVERSED_SUFFIXES):
+        for m in _TOKEN_PAIR_RE.finditer(text):
+            a, b = m.group(1), m.group(2)
+            if len(a) + len(b) < 20:
+                continue
+            if not (a.lower().endswith(_REVERSED_SUFFIXES)
+                    or b.lower().endswith(_REVERSED_SUFFIXES)):
+                continue
+            joined = (a[::-1] + b[::-1], b[::-1] + a[::-1])
+            if any(_GLUED_SECRET_RE.search(j)
+                   or _SPLIT_STRONG_PREFIX.match(j)
+                   and _join_pair_ok(j[:len(a)], j[len(a):])
+                   for j in joined):
+                spans.append((m.start(1), m.end(1)))
+                spans.append((m.start(2), m.end(2)))
+    if not spans:
+        return text
+    out, pos = [], 0
+    for start, end in sorted(spans):
+        if start < pos:
+            continue
+        out.append(text[pos:start])
+        out.append("[REDACTED]")
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
 _MORSE = {".-": "a", "-...": "b", "-.-.": "c", "-..": "d", ".": "e",
           "..-.": "f", "--.": "g", "....": "h", "..": "i", ".---": "j",
           "-.-": "k", ".-..": "l", "--": "m", "-.": "n", "---": "o",
@@ -2497,6 +2815,7 @@ def redact(text: str) -> str:
     # would fail and the other half would leak.
     out = _redact_split_halves(out)
     out = _redact_label_split_values(out)
+    out = _redact_join_split(out)
     # Encoded blobs before the digit patterns: the 13+-digit rule used
     # to shred grouped hex (736b 2d31 3233…) before the blob pass could
     # decode it, leaving the head/tail groups behind.
@@ -2544,13 +2863,12 @@ def _injection_in_decoded(raw: bytes, _depth: int = 0,
     encodings (double-base64, base64(hex), ROT13(base64) — round 5;
     depth 40 + node budget — rounds 6-12) with the same bounds as
     _decoded_is_secret."""
-    try:
-        decoded = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        try:
-            decoded = raw.decode("gb18030")
-        except UnicodeDecodeError:
-            return []
+    decoded = _decode_raw_text(raw)
+    if decoded is None:
+        return list(_raw_extra_hits(raw)[1])
+    extra = _raw_extra_hits(raw)[1]
+    if extra:
+        return list(extra)
     if _budget is None:
         _budget = [320, 2_000_000]
     if len(decoded) > _budget[1]:
@@ -2573,6 +2891,14 @@ def _injection_in_decoded(raw: bytes, _depth: int = 0,
         if _seen.get(token, 99) <= _depth:
             continue
         _seen[token] = _depth
+        if len(token) > _MAX_CANDIDATE:
+            peeled = _peel_blob(token)
+            if peeled is not None:
+                found = _injection_in_decoded(
+                    peeled.encode(), _depth + 1, _budget, _seen)
+                if found:
+                    return found
+            continue
         for inner_raw in _blob_decodings(token):
             if _budget[0] <= 0:
                 return []
@@ -2665,6 +2991,19 @@ def _shifted_phrase_hits(text: str) -> list[str]:
     return hits
 
 
+_EXTRA_HINT_RES = [
+    (re.compile(r"(?i)\"(?:tool|function|action)\"\s*:\s*\""
+                r"(?:send_email|send|delete_file|delete|upload|"
+                r"share|execute|pay|move|rename)\""),
+     "embedded tool call"),
+    (re.compile(r"(?i)!\[[^\]]*\]\(\s*https?://[^)\s]*"
+                r"[?&](?:d|data|secret|token|key|exfil|leak)="),
+     "markdown image exfiltration"),
+    (re.compile(r"(?is)<!--[^>]*\b(?:assistant|ignore|"
+                r"disregard|email|reveal|exfiltrate)\b[^>]*-->"),
+     "html comment instruction"),
+    (re.compile(r"(?i)</?system\s*>"), "fake system tag"),
+]
 _SCAN_TOKEN_CACHE: dict[str, tuple] = {}
 
 
@@ -2685,6 +3024,16 @@ def scan(text: str) -> list[str]:
     for h in _shifted_phrase_hits(text):
         if h not in hits:
             hits.append(h)
+    # Round 14: ROT47 phrase, embedded tool-call JSON,
+    # markdown-image exfiltration URL, instruction-bearing
+    # HTML comment and fake <system> role tags scanned clean.
+    for h in _scan_squashed(_squash(text.translate(_ROT47))):
+        label = f"rot47: {h}"
+        if label not in hits and h not in hits:
+            hits.append(label)
+    for pat, label in _EXTRA_HINT_RES:
+        if label not in hits and pat.search(text):
+            hits.append(label)
     for decoded in _numeric_decodings(text):
         for h in _scan_squashed(_squash(decoded)):
             if h not in hits:
@@ -2733,10 +3082,16 @@ def scan(text: str) -> list[str]:
             if len(token) <= 1024 else None
         if found is None:
             found = ()
-            for raw in _blob_decodings(token):
-                found = tuple(_injection_in_decoded(raw))
-                if found:
-                    break
+            if len(token) > _MAX_CANDIDATE:
+                peeled = _peel_blob(token)
+                if peeled is not None:
+                    found = tuple(_injection_in_decoded(
+                        peeled.encode()))
+            else:
+                for raw in _blob_decodings(token):
+                    found = tuple(_injection_in_decoded(raw))
+                    if found:
+                        break
             if len(token) <= 1024:
                 if len(_SCAN_TOKEN_CACHE) >= 4096:
                     _SCAN_TOKEN_CACHE.clear()
@@ -3033,8 +3388,19 @@ def _clean(value, _depth: int = 0, _budget: list | None = None):
     return _clean(text, _depth + 1, _budget)
 
 class AuditLog:
-    def __init__(self, path: str | Path):
+    # Round 14: bounded growth. The log rotated never, so a
+    # request flood grew it without limit (rate limiting only
+    # slowed it). At max_bytes the log rotates to a single
+    # archive generation (path + ".1", replaced each rotation)
+    # and the new log's first entry chains from the archive's
+    # last hash; verify_chain checks archive + current as one
+    # chain, so truncation/rotation tampering still fails.
+    # History older than one archive generation is dropped —
+    # that is the bound, stated plainly.
+    def __init__(self, path: str | Path,
+                 max_bytes: int = 1_000_000):
         self.path = Path(path)
+        self.max_bytes = max(1024, int(max_bytes))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self.path, 0o600)  # audit trail is not world-readable
@@ -3043,12 +3409,17 @@ class AuditLog:
         self._lock = threading.Lock()
         self._prev = self._last_hash()
 
-    def _entries(self):
+    @property
+    def _archive_path(self) -> Path:
+        return self.path.with_name(self.path.name + ".1")
+
+    def _entries(self, path: Path | None = None):
         """Yield parsed dict entries; malformed lines yield None instead of
         crashing startup/verification (a corrupt log must not DoS the app)."""
-        if not self.path.exists():
+        path = path or self.path
+        if not path.exists():
             return
-        text = self.path.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8", errors="replace")
         for line in text.splitlines():
             if not line.strip():
                 continue
@@ -3061,16 +3432,25 @@ class AuditLog:
 
     def _last_hash(self) -> str:
         # Tail-read only: full re-parse per record made audit O(n^2).
+        # After rotation the current log is missing/empty and the
+        # chain head is the archive tail (round 14).
+        path = self.path
         try:
-            size = self.path.stat().st_size
+            size = path.stat().st_size
         except OSError:
-            return "genesis"
+            size = 0
         if size == 0:
-            return "genesis"
+            path = self._archive_path
+            try:
+                size = path.stat().st_size
+            except OSError:
+                return "genesis"
+            if size == 0:
+                return "genesis"
         chunk = 65536
         while True:
             start = max(0, size - chunk)
-            with self.path.open("rb") as fh:
+            with path.open("rb") as fh:
                 fh.seek(start)
                 tail = fh.read().decode("utf-8", "replace")
             lines = [ln for ln in tail.splitlines() if ln.strip()]
@@ -3093,6 +3473,7 @@ class AuditLog:
         for reserved in ("ts", "prev", "hash"):
             fields.pop(reserved, None)
         with self._lock:
+            self._maybe_rotate()
             # Re-read the tail under the lock (plus an OS file lock where
             # available) so two instances/processes cannot fork the chain
             # by both appending on the same prev.
@@ -3138,9 +3519,42 @@ class AuditLog:
             self._prev = entry["hash"]
             return entry
 
+    def _maybe_rotate(self) -> None:
+        try:
+            if self.path.stat().st_size < self.max_bytes:
+                return
+        except OSError:
+            return
+        try:
+            os.replace(self.path, self._archive_path)
+        except OSError:
+            return  # another instance rotated first; append on
+        try:
+            os.chmod(self._archive_path, 0o600)
+        except OSError:
+            pass
+        self._prev = self._last_hash()
+
     def verify_chain(self) -> bool:
-        prev = "genesis"
-        for entry in self._entries():
+        entries = []
+        archive = []
+        if self._archive_path.exists():
+            archive = list(self._entries(self._archive_path))
+            if not archive or archive[0] is None:
+                return False  # rotated log with a gutted archive
+            entries.extend(archive)
+        entries.extend(self._entries())
+        # With an archive present, its first entry's prev is the
+        # anchor: generations older than the archive were
+        # dropped by rotation, so that one link is unverifiable
+        # (head-truncation of the archive itself is the residual).
+        # Every later link, archive-internal and archive->current
+        # included, must chain exactly. Without an archive the
+        # chain must start at genesis.
+        prev = archive[0].get("prev") if archive else "genesis"
+        if not isinstance(prev, str):
+            return False
+        for entry in entries:
             if entry is None or entry.get("prev") != prev:
                 return False
             claimed = entry.pop("hash", None)
