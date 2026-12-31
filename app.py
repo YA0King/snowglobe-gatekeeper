@@ -155,7 +155,11 @@ def sanitize_entries(entries) -> list[dict]:
 
 def run_action(client, source: str, action: str, file_id: str = "",
                query: str = "") -> dict:
-    action = (action or "").strip().lower()[:50]
+    # Malformed caller types fail closed, never crash the gate:
+    # int action / int file_id / bytes document all raised before.
+    action = (action if isinstance(action, str) else "").strip().lower()[:50]
+    file_id = file_id if isinstance(file_id, str) else str(file_id or "")
+    query = query if isinstance(query, str) else str(query or "")
     # Gate FIRST, with no document read: a denied action must not touch the
     # file at all (no content, no existence oracle), and list/search must
     # not read a file they were handed as a side channel.
@@ -167,6 +171,10 @@ def run_action(client, source: str, action: str, file_id: str = "",
         try:
             resolved = resolve_file_id(client, file_id[:200])
             text = client.read_file_text(resolved)
+            if isinstance(text, (bytes, bytearray)):
+                text = decode_text_bytes(bytes(text))
+            elif not isinstance(text, str):
+                text = str(text or "")
         except Exception:
             error = "file not found or unreadable"
     decision = decide(action, text)

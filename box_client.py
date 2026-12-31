@@ -30,6 +30,15 @@ _PROVIDER = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _MAX_RESPONSE = 5_000_000
 
 
+def _clamp_bytes(max_bytes) -> int:
+    """max_bytes as a safe slice bound: float/str/inf used to crash
+    read_file_text with TypeError/OverflowError."""
+    try:
+        return max(0, min(int(max_bytes), _MAX_RESPONSE))
+    except (TypeError, ValueError, OverflowError):
+        return 200_000
+
+
 class ConnectorNotReady(RuntimeError):
     """Box connector missing/restricted — carries the admin next step."""
 
@@ -46,6 +55,14 @@ def decode_text_bytes(raw: bytes) -> str:
                      (b"\xef\xbb\xbf", "utf-8-sig")):
         if raw.startswith(bom):
             return raw.decode(enc, errors="replace")
+    # BOM-less UTF-16 (ASCII-heavy): NULs pile up on one byte parity.
+    # Without this the text decoded to garbage and the scanner was blind.
+    if len(raw) >= 8 and b"\x00" in raw:
+        even, odd = raw[0::2], raw[1::2]
+        if odd.count(0) > len(odd) * 0.3 and even.count(0) < len(even) * 0.05:
+            return raw.decode("utf-16-le", errors="replace")
+        if even.count(0) > len(even) * 0.3 and odd.count(0) < len(odd) * 0.05:
+            return raw.decode("utf-16-be", errors="replace")
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -53,7 +70,9 @@ def decode_text_bytes(raw: bytes) -> str:
     try:
         return raw.decode("gb18030")
     except UnicodeDecodeError:
-        return raw.decode("utf-8", errors="replace")
+        # Latin-1 never fails and preserves Western text (café) that
+        # UTF-8-with-replacement used to mangle into U+FFFD.
+        return raw.decode("latin-1")
 
 
 def _validate_gateway(url: str) -> str:
@@ -70,6 +89,13 @@ def _validate_gateway(url: str) -> str:
     if parts.username or parts.password or parts.query or parts.fragment:
         raise ConnectorNotReady(
             "gateway URL must not carry credentials, query or fragment")
+    try:
+        _ = parts.port  # raises on :99999 / :abc, accepted before
+    except ValueError as exc:
+        raise ConnectorNotReady(f"gateway URL has invalid port: {exc}") from exc
+    if ";" in parts.path:
+        # Matrix params: servers disagree on /box;param/2.0/… routing.
+        raise ConnectorNotReady("gateway URL path contains ';'")
     # Dot segments / encoded separators in the base path would let the
     # appended allowlisted path resolve somewhere else entirely
     # (http://gw/../admin + /2.0/…), on some servers differently than here.
@@ -196,7 +222,7 @@ class BoxGatewayClient:
     def _clamp_limit(limit: int) -> int:
         try:
             return max(1, min(int(limit), 1000))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 50
 
     @staticmethod
@@ -229,7 +255,7 @@ class BoxGatewayClient:
         if not str(file_id).isdigit() or not str(file_id).isascii():
             raise PermissionError(f"file_id {file_id!r} is not a Box id")
         raw = self._get(f"/2.0/files/{file_id}/content")
-        return decode_text_bytes(raw[:max(0, max_bytes)])
+        return decode_text_bytes(raw[:_clamp_bytes(max_bytes)])
 
 
 class MockBoxClient:
@@ -245,7 +271,7 @@ class MockBoxClient:
     def _clamp(limit, default: int) -> int:
         try:
             return max(0, min(int(limit), 10_000))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return default
 
     def list_folder(self, folder_id: str = "0", limit: int = 50) -> list[dict]:
@@ -266,4 +292,4 @@ class MockBoxClient:
                 if q in self._files[e["id"]].casefold()][:limit]
 
     def read_file_text(self, file_id: str, max_bytes: int = 200_000) -> str:
-        return self._files[file_id][:max(0, max_bytes)]
+        return self._files[file_id][:_clamp_bytes(max_bytes)]

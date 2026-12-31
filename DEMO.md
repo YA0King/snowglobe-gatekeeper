@@ -5,7 +5,7 @@ share post
 (https://www.reddit.com/r/fly_io/comments/1yultmp/i_built_a_personal_agent_on_a_sprite_that_cant/):
 Act 1 is real Box live (`GET /api/list`, source=box-connector, real
 file ids). Note: the live build has since been hardened and redeployed
-(2026-12-30, 2026-12-31; 41 local tests) — Act 2 now flags 9 injection
+(2026-12-30, 2026-12-31; live build now 54 local tests after round-4 hardening redeploy, acceptance 11/11) — Act 2 now flags 9 injection
 hints on the poisoned doc.
 
 ## 0:00–0:15 Hook

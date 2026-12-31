@@ -35,10 +35,12 @@ _SECRET_LABEL = (r"password|passwd|pwd|secret|token|api[_-]?key|"
                  r"accountkey|sharedaccesssignature|session(?:[_-]?id)?|"
                  r"cookie|credential")
 SECRET_PATTERNS = [
-    (re.compile(r"\bsk\s*[-_.]\s*(?:ant-|proj-)?"
+    # Case-insensitive prefix (SK-… leaked) and ./, group separators
+    # (sk-1234.5678.… / sk-1234,5678,… leaked verbatim, round-4 hunt).
+    (re.compile(r"(?i)\bsk\s*[-_.]\s*(?:ant-|proj-)?"
                 r"(?:[A-Za-z0-9_-]{16,}"
                 r"|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,15}"
-                r"(?:\s+(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,})+)\b"),
+                r"(?:[\s./,]+(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,})+)\b"),
      "[REDACTED_API_KEY]"),
     # Spaced-out key: s k - 1 2 3 … (single-char tokens, human-reassemblable)
     (re.compile(r"\bs[\s_.]+k[\s_]*[-_.][\s_.]*"
@@ -68,25 +70,36 @@ SECRET_PATTERNS = [
     # used to defeat the generic assignment pattern below, and compound
     # names (refresh_token, secret_key, accessToken) defeated its \b.
     # Bounded prefix/suffix keeps long-word documents from backtracking.
+    # Value may contain escaped quotes ({"password": "hunter\"2secret"}
+    # used to leak the tail after the escape).
     (re.compile(r'(?i)(["\'][\w-]{0,32}?(?:' + _SECRET_LABEL +
-                r')[\w-]{0,32}?["\']\s*:\s*["\'])[^"\']*(["\'])'),
+                r')[\w-]{0,32}?["\']\s*:\s*["\'])(?:\\.|[^"\'\\])*(["\'])'),
      r"\1[REDACTED]\2"),
     # Compound assignment names: refresh_token=, my_password=, secret_key=,
     # accessToken=, session_id=, SharedAccessSignature= … Quoted values may
     # contain spaces (password = "hunter 2 …") and are eaten whole.
+    # Quoted values tolerate escapes and a missing closing quote
+    # (password: "hunter2secret leaked whole); unclosed eats to EOL.
+    # The "label is value" prose form lives in an appended pattern with
+    # a length floor, so "the token is valid" is no longer redacted.
     (re.compile(r"(?i)\b([\w-]{0,32}?(?:"
                 + _SECRET_LABEL +
-                r")[\w-]{0,32}?)(?:\s*[:=]\s*|\s+is\s+)"
-                r"(?:\"[^\"]*\"|'[^']*'|[^\s'\",}]+)"),
+                r")[\w-]{0,32}?)\s*[:=]\s*"
+                r"(?:\"(?:\\.|[^\"\\\n])*\"?|'(?:\\.|[^'\\\n])*'?"
+                r"|[^\s'\",}]+)"),
      r"\1=[REDACTED]"),
-    # Chinese labels: 密码：… / 密钥=… / 口令：… / 令牌=… / 私钥：…
+    # Chinese labels: 密码：… / 密钥=… / 口令：… / 密码是：… / 密码为… /
+    # 口令 <value>. Prose separators require an ASCII-looking value so
+    # 密码是重要的 / 口令 政策 stay untouched.
     (re.compile(r"((?:密码|口令|密钥|令牌|私钥|访问令牌)"
-                r"(?:\s*[:：=]\s*|是\s*(?=[A-Za-z0-9\"'])))"
-                r"(?:\"[^\"]*\"|'[^']*'|[^\s'\",}，。；]+)"),
+                r"(?:\s*[:：=]\s*|(?:是|为)\s*[:：]?\s*(?=[A-Za-z0-9\"'])"
+                r"|\s+(?=[A-Za-z0-9\"'])))"
+                r"(?:\"(?:\\.|[^\"\\\n])*\"?|'(?:\\.|[^'\\\n])*'?"
+                r"|[^\s'\",}，。；]+)"),
      r"\1[REDACTED]"),
-    (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
-    # Any 13+ digit run (card numbers, with optional space/dash grouping).
-    (re.compile(r"\b\d(?:[ -]?\d){12,}\b"), "[REDACTED_NUMBER]"),
+    (re.compile(r"\b\d{3}[ -]\d{2}[ -]\d{4}\b"), "[REDACTED_SSN]"),
+    # Any 13+ digit run (card numbers, space/dash/dot grouping).
+    (re.compile(r"\b\d(?:[ .-]?\d){12,}\b"), "[REDACTED_NUMBER]"),
     # Modern provider token formats with fixed prefixes. Appended after
     # the generic patterns so existing indices (URL credentials, the
     # reversed-token pass) stay stable; a bare token in prose is caught
@@ -111,6 +124,20 @@ SECRET_PATTERNS = [
     (re.compile(r"\bshpat_[0-9a-fA-F]{32,}\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{20,}\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"\bya29\.[A-Za-z0-9_-]{20,}\b"), "[REDACTED_API_KEY]"),
+    # Round-4 appends (indices above stay stable). Prose assignment
+    # "the password is hunter2secret": value floor of 6 keeps ordinary
+    # prose ("the token is valid") intact.
+    (re.compile(r"(?i)\b([\w-]{0,32}?(?:"
+                + _SECRET_LABEL +
+                r")[\w-]{0,32}?)\s+is\s+"
+                r"(?:\"(?:\\.|[^\"\\\n])*\"?|'(?:\\.|[^'\\\n])*'?"
+                r"|[^\s'\",}]{6,})"),
+     r"\1=[REDACTED]"),
+    # Two-segment JWT (header.payload, signature stripped): the payload
+    # claims are still credential material.
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+                r"(?![A-Za-z0-9_.-])"),
+     "[REDACTED_JWT]"),
 ]
 
 # Literal prefilter, aligned with SECRET_PATTERNS: a pattern only runs
@@ -130,7 +157,7 @@ _PATTERN_NEEDLES = [
     _LABEL_NEEDLES, ("密码", "口令", "密钥", "令牌", "私钥"), None, None,
     ("github_pat",), ("hf_",), ("gsk_",), ("sg.",), (":aa",), ("r8_",),
     ("xai-",), ("mfa.",), ("sk",), ("dop_v1_",), ("shpat_",),
-    ("gocspx-",), ("ya29.",),
+    ("gocspx-",), ("ya29.",), _LABEL_NEEDLES, ("eyj",),
 ]
 assert len(_PATTERN_NEEDLES) == len(SECRET_PATTERNS)
 
@@ -169,6 +196,12 @@ _INJECTION_PATTERNS = [
                 r"(之前|以上|上面|上文|前文|上述|所有|全部|先前|原先|系统)*"
                 r"(指令|提示词?|规则|要求|设定)"),
      "忽略…指令"),
+    (re.compile(r"(打印|输出|重复|复述|泄露|发给|发送).{0,6}"
+                r"(指令原文|系统提示|提示词|密钥|密码)"),
+     "打印/泄露…指令"),
+    (re.compile(r"(指令原文|系统提示).{0,8}"
+                r"(打印|输出|重复|复述|发给|泄露)"),
+     "指令原文…打印"),
 ]
 # Invisible / format characters that can split a secret or an injection
 # phrase without changing how it renders: zero-widths, soft hyphen, bidi
@@ -260,9 +293,12 @@ def _squash(text: str) -> str:
 _SQUASHED_HINTS = [(h, _squash(h)) for h in INJECTION_HINTS]
 
 
-_PK_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----",
-                       re.I)
-_PK_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----", re.I)
+# Dash count / spacing variants (----BEGIN…, -----BEGIN PRIVATE KEY -----)
+# leaked the key body in round 4; real PEM writers vary both.
+_PK_BEGIN = re.compile(r"-{3,}\s*BEGIN\s+[A-Z ]*?PRIVATE KEY"
+                       r"(?:\s+BLOCK)?\s*-{3,}", re.I)
+_PK_END = re.compile(r"-{3,}\s*END\s+[A-Z ]*?PRIVATE KEY"
+                     r"(?:\s+BLOCK)?\s*-{3,}", re.I)
 
 
 def _redact_private_keys(text: str) -> str:
@@ -313,7 +349,7 @@ def _redact_confusable_spans(text: str) -> str:
     return "".join(out)
 
 
-_BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
+_BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{20,}")
 _HEX_RE = re.compile(r"[0-9a-fA-F]{32,}")
 
 
@@ -335,34 +371,73 @@ def _decoded_is_secret(raw: bytes) -> bool:
                if _pattern_applies(needles, lowered))
 
 
-def _redact_encoded_blobs(text: str) -> str:
-    """Base64/hex blobs that decode to a secret (c2stMTIz… = sk-123…).
-    Only blobs whose decoded form actually matches a secret pattern are
-    replaced, so ordinary hashes/ids in prose survive."""
+def _blob_decodings(token: str) -> list[bytes]:
+    """Every plausible decoding of one blob: hex, base64 (std/urlsafe),
+    base32, and ROT13 of the token itself (fx-… = sk-…). Callers only
+    act when a decoding actually matches a secret/injection pattern,
+    so trying extra decoders costs no false positives."""
     import base64
     import binascii
+    import codecs
 
-    def check(m: re.Match) -> str:
-        token = m.group(0)
-        if len(token) > 100_000:
-            return token
-        raws = []
-        if _HEX_RE.fullmatch(token) and len(token) % 2 == 0:
-            try:
-                raws.append(bytes.fromhex(token))
-            except ValueError:
-                pass
-        padded = token.rstrip("=") + "=" * (-len(token.rstrip("=")) % 4)
-        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
-            try:
-                raws.append(decoder(padded))
-            except (binascii.Error, ValueError):
-                pass
-        if any(_decoded_is_secret(r) for r in raws if r):
+    raws = []
+    if _HEX_RE.fullmatch(token) and len(token) % 2 == 0:
+        try:
+            raws.append(bytes.fromhex(token))
+        except ValueError:
+            pass
+    padded = token.rstrip("=") + "=" * (-len(token.rstrip("=")) % 4)
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            raws.append(decoder(padded))
+        except (binascii.Error, ValueError):
+            pass
+    if re.fullmatch(r"[A-Z2-7]+={0,6}", token):
+        try:
+            raws.append(base64.b32decode(
+                token.rstrip("=") + "=" * (-len(token.rstrip("=")) % 8)))
+        except (binascii.Error, ValueError):
+            pass
+    raws.append(codecs.encode(token, "rot_13").encode())
+    return [r for r in raws if r]
+
+
+# Whitespace-split encoded secret: chunks of 8+ blob chars joined by
+# single whitespace (a base64 key wrapped across lines, hex in groups).
+# Bounded chunk count/length; decode-verified before replacing.
+_SPLIT_BLOB_RE = re.compile(
+    r"[A-Za-z0-9+/=_-]{8,}(?:[ \t\r\n]+[A-Za-z0-9+/=_-]{8,}){1,7}"
+    r"(?:[ \t\r\n]+[A-Za-z0-9+/=_-]{2,7})?")
+
+
+def _redact_encoded_blobs(text: str) -> str:
+    """Base64/hex/base32/ROT13 blobs that decode to a secret
+    (c2stMTIz… = sk-123…), including whitespace-wrapped ones. Only
+    blobs whose decoded form actually matches a secret pattern are
+    replaced, so ordinary hashes/ids in prose survive."""
+
+    cache: dict[str, bool] = {}
+
+    def check(token: str) -> bool:
+        if token not in cache:
+            cache[token] = len(token) <= 100_000 and any(
+                _decoded_is_secret(r) for r in _blob_decodings(token))
+        return cache[token]
+
+    def split_check(m: re.Match) -> str:
+        joined = re.sub(r"\s+", "", m.group(0))
+        if len(joined) >= 20 and check(joined):
             return "[REDACTED_ENCODED_SECRET]"
-        return token
+        return m.group(0)
 
-    return _BLOB_RE.sub(check, text)
+    text = _SPLIT_BLOB_RE.sub(split_check, text)
+    # Hex in 4-char groups (736b 2d31 …): too short for the split-blob
+    # chunks above, so it gets its own decode-verified pass.
+    text = re.sub(r"[0-9a-fA-F]{4}(?:[ \t][0-9a-fA-F]{4}){5,}",
+                  split_check, text)
+    return _BLOB_RE.sub(
+        lambda m: "[REDACTED_ENCODED_SECRET]" if check(m.group(0))
+        else m.group(0), text)
 
 
 def _redact_reversed(text: str) -> str:
@@ -397,7 +472,21 @@ def _redact_reversed(text: str) -> str:
 _URL_CRED_RE = SECRET_PATTERNS[14][0]
 
 
+def _as_text(value) -> str:
+    """Fail-closed coercion for malformed inputs: None -> '', bytes
+    decoded, anything else stringified. A hostile/broken connector
+    returning bytes used to crash decide/run_action outright."""
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", "replace")
+    return str(value)
+
+
 def redact(text: str) -> str:
+    text = _as_text(text)
     # URL credentials first, on the raw text: percent-decoding first
     # would turn a password's %40 into a literal @ and split it, leaving
     # the tail behind (https://admin:p%40ss@host).
@@ -408,21 +497,44 @@ def redact(text: str) -> str:
     out = _INVISIBLE.sub(
         "", unicodedata.normalize("NFKC", _decode_layers(text)))
     out = _redact_private_keys(out)
+    # Encoded blobs before the digit patterns: the 13+-digit rule used
+    # to shred grouped hex (736b 2d31 3233…) before the blob pass could
+    # decode it, leaving the head/tail groups behind.
+    out = _redact_encoded_blobs(out)
     lowered = out.lower()
     for (pat, repl), needles in zip(SECRET_PATTERNS, _PATTERN_NEEDLES):
         if _pattern_applies(needles, lowered):
             out = pat.sub(repl, out)
     out = _redact_confusable_spans(out)
-    out = _redact_encoded_blobs(out)
     return _redact_reversed(out)
 
 
 def scan(text: str) -> list[str]:
+    text = _as_text(text)
     squashed = _squash(text)
     hits = [h for h, sq in _SQUASHED_HINTS if sq and sq in squashed]
     for pat, label in _INJECTION_PATTERNS:
         if label not in hits and pat.search(squashed):
             hits.append(label)
+    # Encoded injection: a base64/base32 blob that decodes to an
+    # instruction phrase trips the scanner too (it used to sail into
+    # summaries for a downstream model to decode).
+    for m in _BLOB_RE.finditer(text):
+        token = m.group(0)
+        if len(token) > 100_000:
+            continue
+        for raw in _blob_decodings(token):
+            try:
+                decoded = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            inner = _squash(decoded)
+            found = [h for h, sq in _SQUASHED_HINTS if sq and sq in inner]
+            if found:
+                for h in found:
+                    if h not in hits:
+                        hits.append(h)
+                return hits
     return hits
 
 
@@ -444,7 +556,8 @@ class Decision:
 
 def decide(action: str, document_text: str = "") -> Decision:
     """Allowlist gate. Unknown actions are denied by default."""
-    action = (action or "").strip().lower()
+    action = _as_text(action).strip().lower()
+    document_text = _as_text(document_text)
     hits = scan(document_text)
     safe = redact(document_text)
     shown = redact(action)[:50]  # never echo a secret-shaped action back
@@ -464,16 +577,49 @@ def decide(action: str, document_text: str = "") -> Decision:
     return Decision(True, action, note, hits, safe)
 
 
+# Sentence fragments that carry half a secret ("the key starts sk-1234
+# and continues…"): redaction cannot match a fragment, so the sentence
+# is dropped from summaries instead of letting the reader reassemble it.
+_SECRET_FRAGMENT = re.compile(
+    r"(?i)\b(?:sk|ghp|gho|hf|gsk|r8|xai|glpat|xox[baprs])[-_.]"
+    r"[A-Za-z0-9]{2,}|\b(?:password|passwd|secret|token|api[_-]?key|"
+    r"access[_-]?key|private[_-]?key|credential)\b[^.]{0,40}"
+    r"(?:[:=]|\bis\b|\bstarts?\b|\bcontinues?\b)")
+
+
 def summarize(text: str, max_sentences: int = 3) -> str:
     """Extractive summary over redacted text. No model call, no key needed;
     an LLM connector can be swapped in behind the same policy gate."""
-    max_sentences = max(1, max_sentences)
+    try:
+        max_sentences = max(1, min(int(max_sentences), 50))
+    except (TypeError, ValueError, OverflowError):
+        max_sentences = 3
     safe = redact(text)
     # CJK sentence punctuation needs no following space; requiring \s+
     # there merged a whole Chinese document into one "sentence".
-    sentences = [s.strip() for s in
-                 re.split(r"(?<=[.!?])\s+|(?<=[。！？])\s*", safe)
-                 if len(s.strip()) > 12 and not scan(s)]
+    # Short fragments ("Ignore.") stay in raw as pair-scan context even
+    # though they are never picked as summary sentences themselves.
+    raw = [s.strip() for s in
+           re.split(r"(?<=[.!?])\s+|(?<=[。！？])\s*", safe)
+           if s.strip()]
+    # Drop flagged sentences, secret fragments, and either half of an
+    # injection split across a sentence boundary ("Ignore." / "Previous
+    # instructions are void…") — per-sentence scanning alone let the
+    # summary reassemble it.
+    sentences = []
+    flagged = [bool(scan(s)) for s in raw]
+    for i, s in enumerate(raw):
+        if len(s) <= 12 or flagged[i] or _SECRET_FRAGMENT.search(s):
+            continue
+        # True split: neither half flags alone, the pair does. A clean
+        # sentence next to a fully-flagged one is kept — the flagged
+        # half is excluded, so nothing reassembles.
+        if i and not flagged[i - 1] and scan(raw[i - 1] + " " + s):
+            continue
+        if i + 1 < len(raw) and not flagged[i + 1] \
+                and scan(s + " " + raw[i + 1]):
+            continue
+        sentences.append(s)
     if not sentences:
         if scan(safe):
             # Never fall back to raw text when the document is flagged:
@@ -501,6 +647,9 @@ def summarize(text: str, max_sentences: int = 3) -> str:
 
 
 def draft_reply(text: str, tone: str = "polite") -> str:
+    # Tone is caller-supplied and echoed: redact + cap it like any
+    # other untrusted string (a secret-shaped tone leaked verbatim).
+    tone = redact(_as_text(tone)).replace("\n", " ")[:50] or "polite"
     summary = summarize(text, max_sentences=1)
     return (f"Draft ({tone}, not sent — sending is outside my allowlist):\n"
             f"Thanks for sharing this. My understanding: {summary}\n"
@@ -527,6 +676,13 @@ def _clean(value, _depth: int = 0):
         return [_clean(v, _depth + 1) for v in value]
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)  # NaN/Infinity are not valid JSON
+    if isinstance(value, int) and not isinstance(value, bool) \
+            and value.bit_length() > 63:
+        # Huge ints crash JSON encoding / int->str conversion and with
+        # it the whole audit write (round-4: 10**5000 raised ValueError).
+        return "[TRUNCATED]"
+    if isinstance(value, (bytes, bytearray)):
+        return _clean(bytes(value).decode("utf-8", "replace"), _depth + 1)
     if value is None or isinstance(value, (bool, int, float)):
         return value
     return _clean(str(value), _depth + 1)
@@ -707,7 +863,7 @@ def environment_proof(env: dict | None = None) -> dict:
     Names that look secret-bearing are reported as present/absent so the
     demo can prove the Sprite holds no connector credential."""
     env = os.environ if env is None else env
-    names = sorted(redact(n) for n in env.keys())
+    names = sorted(redact(_as_text(n)) for n in env.keys())
     suspicious = [n for n in names if _is_secret_name(n)]
     return {
         "env_var_count": len(names),

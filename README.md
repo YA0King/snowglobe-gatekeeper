@@ -113,3 +113,15 @@ summarize flags 9 injection hints with no `safe_text` in the
 response, `send_email` denied, `/api/proof` shows
 `secret_shaped_names: []` and `holds_connector_key: false`, and
 `/api/audit` reports `chain_valid: true`.
+
+## Verified live (2026-12-31, round-4 hardening redeploy)
+A fourth self-audit round (split/uppercase keys, quoted-value escapes,
+Chinese label variants, private-key header variants, whitespace-wrapped
+base64 / base32 / grouped-hex / ROT13 encoded secrets, encoded and
+cross-sentence injection, malformed-input fail-closed) brought the
+local suite to 54 tests, all passing. Redeployed to the same Sprite
+on 2026-12-31 (remote hashes match local, py_compile OK, http
+service restarted) and re-verified live: acceptance check 11/11 —
+`/api/list` source `box-connector`, summarize flags 9 injection
+hints with no `safe_text`, `send_email` denied, `/api/proof` clean,
+`/api/audit` `chain_valid: true`.

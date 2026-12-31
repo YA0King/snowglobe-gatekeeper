@@ -33,7 +33,7 @@ redacted and refused.
   (source=box-connector), poisoned doc flagged and redacted,
   send/delete denied, `/api/proof` clean.
 - [x] Hardened build redeployed 2026-12-30 and again 2026-12-31 after
-  three self-audit rounds (41 local tests passing). Live re-verification:
+  four self-audit rounds (54 local tests passing after the fourth round on 2026-12-31, redeployed same day, acceptance 11/11). Live re-verification:
   root 200, `/api/list` source `box-connector`, summarize flags 9
   injection hints with the planted token redacted and no `safe_text`
   field, `send_email` denied, `/api/proof` shows
