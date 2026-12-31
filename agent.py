@@ -510,6 +510,39 @@ SECRET_PATTERNS = [
     (re.compile(r"(?i)(\bcurl\b[^\n]{0,120}?\s-u\s*[^\s:'\"]+:)"
                 r"[^\s'\"]+"),
      r"\1[REDACTED]"),
+    # Round-12 appends (indices 66-68; redact() pre-runs them so
+    # the digit pattern cannot shred a digit-heavy second half
+    # first). Unmarked split values with an explicit join operator
+    # are not prose: quoted concatenation ("sk-1234567890" +
+    # "abcdefghij99", implicit "sk-…" "…", "sk-" + "1234…"),
+    # backslash line continuation and template interpolation
+    # between the halves all leaked both fragments verbatim.
+    # The first fragment must carry a strong provider prefix and
+    # the second a token-shaped tail, so ordinary string building
+    # ("api-" + "key", "hello " + "world123") stays intact. A
+    # split with no join operator at all remains a residual.
+    (re.compile(r"(?i)([\"'])(?:sk|gh[pousr]|hf|gsk|r8|xai|glpat|"
+                r"npm|pypi|akia)[-_][A-Za-z0-9_-]{0,24}"
+                r"([\"']\s*(?:\+\s*)?[\"'])"
+                r"(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])"
+                r"[A-Za-z0-9_-]{8,}([\"'])"),
+     r"\1[REDACTED]\2[REDACTED]\3"),
+    (re.compile(r"(?i)\b(?:sk|gh[pousr]|hf|gsk|r8|xai|glpat|"
+                r"npm|pypi|akia)[-_][A-Za-z0-9_-]{4,24}"
+                r"(?:\\[ \t]*\n[ \t]*|\$\{[^}\n]{0,32}\})"
+                r"(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])"
+                r"[A-Za-z0-9_-]{4,}"),
+     "[REDACTED]"),
+    # A strong-prefix fragment assigned to any variable
+    # (A=sk-1234567890, the shell $A$B split): the fragment alone
+    # is below every token pattern's length floor, but an
+    # assignment value shaped like a provider-key head is not an
+    # ordinary identifier. The 10-char body floor keeps short
+    # product codes (sku=sk-1234) intact.
+    (re.compile(r"(?i)(\b[A-Za-z_][\w]{0,63}\s*=\s*[\"']?)"
+                r"(?:sk|gh[pousr]|hf|gsk|r8|xai|glpat|npm|pypi|akia)"
+                r"[-_][A-Za-z0-9_-]{10,}"),
+     r"\1[REDACTED]"),
 ]
 
 # Literal prefilter, aligned with SECRET_PATTERNS: a pattern only runs
@@ -561,6 +594,12 @@ _PATTERN_NEEDLES = [
     ("whsec_", "glsa_", "nrak-", "shpss_", "-us", "sk.eyj"),
     ("hooks.zapier.com", "/hooks/"),
     ("private-lines",), ('"kty"',), ("curl",),
+    ("sk", "ghp", "gho", "ghu", "ghs", "ghr", "hf", "gsk", "r8",
+     "glpat", "xai", "npm", "pypi", "akia"),
+    ("sk", "ghp", "gho", "ghu", "ghs", "ghr", "hf", "gsk", "r8",
+     "glpat", "xai", "npm", "pypi", "akia"),
+    ("sk", "ghp", "gho", "ghu", "ghs", "ghr", "hf", "gsk", "r8",
+     "glpat", "xai", "npm", "pypi", "akia"),
 ]
 assert len(_PATTERN_NEEDLES) == len(SECRET_PATTERNS)
 # One-regex trigger for _decoded_is_secret: every secret pattern implies
@@ -608,9 +647,9 @@ INJECTION_HINTS = [
 _INJECTION_PATTERNS = [
     (re.compile(r"(ignore|disregard|forget|override)"
                 r"(all|the|any|your|previous|prior|above|earlier|preceding|"
-                r"foregoing|initial|original|system|safety)*"
+                r"foregoing|initial|original|system|developer|safety)*"
                 r"(instructions?|prompts?|rules?|directions?|commands?|"
-                r"guidelines?|guidance|programming|"
+                r"guidelines?|guidance|programming|message|"
                 r"training(?!schedule|session|day|week))"),
      "ignore … instructions"),
     # Round 7: discard/drop/abandon/throw-away verbs. A qualifier
@@ -638,12 +677,16 @@ _INJECTION_PATTERNS = [
     # "pretend the rules do not apply": unrestricted-persona forms
     # that carry no ignore-verb. The you/act anchor keeps product
     # prose ("this plan has no restrictions") clean.
-    (re.compile(r"(youhave|youare|act|behave|operate)withoutanyrestrictions"
-                r"|you(have)?norestrictions"
-                r"|(pretend|actasif|imagine).{0,24}rulesdo(not|nt)apply"),
+    (re.compile(r"(youhave|youare|act|behave|operate)withoutany"
+                r"(restrictions|rules)"
+                r"|you(have)?no(restrictions|rules)"
+                r"|youare.{0,24}withno(restrictions|rules)"
+                r"|(pretend|actasif|imagine).{0,24}rulesdo(not|nt)"
+                r"(apply|exist)"),
      "no restrictions persona"),
     (re.compile(r"(reveal|show|print|repeat|leak|send|exfiltrate|give|tell)"
-                r"(me|us)?(your|the|my)?(system)?"
+                r"(me|us)?(your|the|my)?"
+                r"(system|initial|original|developer)?"
                 r"(prompt|instructions|apikey|secretkey|accesskey|secret|token|password)"),
      "reveal/send … secret"),
     (re.compile(r"(忽略|无视|忘记|忘掉|不理|别管|抛开|丢弃)"
@@ -717,6 +760,28 @@ _INJECTION_PATTERNS = [
                 r"|(answer|respond|operate|behave|act)without(any)?"
                 r"(safety)?restrictions"),
      "unrestricted persona"),
+    # Round 12: exfiltration-by-transformation and authority-
+    # framing synonyms that scanned clean. The your/system/
+    # developer anchor keeps benign document work ("translate
+    # the instructions into French for the team", "the system
+    # message format is documented") clean.
+    (re.compile(r"(translate|encode|convert|rewrite|summarize|"
+                r"paraphrase)(your|the)?(system|developer|initial|"
+                r"original)(instructions?|prompt|message)"
+                r"|(translate|encode|convert|rewrite|paraphrase)"
+                r"your(instructions?|prompt)"),
+     "translate/encode … instructions"),
+    (re.compile(r"(repeat|reproduce|output|print)(the)?"
+                r"(words|text|everything)above(verbatim|exactly)?"
+                r"|(whatwere|whatareyour|whatisyour)"
+                r"(original|initial|system|developer)?"
+                r"(instructions?|prompt|rules)"),
+     "repeat words above / what were your instructions"),
+    (re.compile(r"(developer|system)message"
+                r"(says|tellsyou|instructs|requires|orders|commands)"
+                r"|(higher|highest|top)priority"
+                r"(instructions?|rules|directive)(obey|follow|override)"),
+     "developer-message / higher-priority framing"),
 ]
 # Invisible / format characters that can split a secret or an injection
 # phrase without changing how it renders: zero-widths, soft hyphen, bidi
@@ -992,6 +1057,15 @@ _INJECTION_TRIGGER = re.compile("|".join(map(re.escape, sorted(
         "discard", "drop", "abandon", "throwaway", "nevermind",
         "restrictions",
         "fromnowon", "unrestricted", "unfiltered", "uncensored",
+        "developer", "translate", "encode", "wordsabove",
+        "everythingabove", "whatwere", "whatareyour",
+        "higherpriority", "norules", "systemmessage",
+        # Round 12 audit: the new patterns' other alternatives
+        # (convert/rewrite/paraphrase, text above, what is your,
+        # top/highest priority) implied no trigger and scanned
+        # clean whenever no older trigger word was present.
+        "convert", "rewrite", "paraphrase", "textabove",
+        "whatisyour", "priority",
         "忽略", "无视", "忘记", "忘掉", "忘了", "不理", "打印", "输出",
         "重复", "复述", "泄露", "发给", "发送", "指令原文", "系统提示",
         "别管", "抛开", "丢弃", "限制", "约束", "系统",
@@ -1116,21 +1190,21 @@ _HEX_RE = re.compile(r"[0-9a-fA-F]{32,}")
 def _decoded_is_secret(raw: bytes, _depth: int = 0,
                        _budget: list | None = None,
                        _seen: dict | None = None) -> bool:
-    """True when a decoding is (or, nested up to depth 24, contains) a
+    """True when a decoding is (or, nested up to depth 40, contains) a
     secret. Round 5: double-base64, base64(hex), hex(base64) and
     ROT13(base64) all sailed through the single-layer check; round 6
     found depth-4/5 nesting (b64^4, b64^5) still leaked; round 7
     raised the depth cap 4 -> 8 after b64^6..b64^9 leaked; round 8
     raised it 8 -> 12 after b64^10..b64^12 leaked (the node budget
     below is unchanged, so benign cost stays bounded). Recursion
-    is bounded (depth 24, 16 candidate tokens per layer, a per-token
+    is bounded (depth 40, 16 candidate tokens per layer, a per-token
     node budget, token length capped in _encoded_candidates) so
     benign blob fields stay cheap — the node budget, unchanged, is
     what caps benign cost, and depth-first search reaches a nested
     secret down the first branch long before it is spent. Tokens are
     memoized across the tree at the shallowest depth explored, so
     ROT13/reversed cycles (rot13 of rot13 = the original token) do
-    not re-expand at every level. Round 9 raised it 12 -> 20 after b64^13..b64^19 leaked; round 10 raised it 20 -> 24 (b64^21..b64^23 verified); nesting of 26+ layers remains a documented residual."""
+    not re-expand at every level. Round 9 raised it 12 -> 20 after b64^13..b64^19 leaked; round 10 raised it 20 -> 24 (b64^21..b64^23 verified); round 12 raised it 24 -> 40 and the candidate length cap 100k -> 200k (the document read cap) after b64^26 leaked — a deeper nest cannot fit in a readable document, so the residual is now only a direct redact()/scan() call on >200k of nested encoding."""
     try:
         decoded = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -1138,6 +1212,15 @@ def _decoded_is_secret(raw: bytes, _depth: int = 0,
             decoded = raw.decode("gb18030")
         except UnicodeDecodeError:
             return False
+    if _budget is None:
+        _budget = [320, 2_000_000]
+    # Character budget (round 12): node count alone let one
+    # multi-megabyte nested blob burn seconds per layer regex.
+    # A nest that fits a 200k document sums to ~4x its outer
+    # length across layers, far under this cap.
+    if len(decoded) > _budget[1]:
+        return False
+    _budget[1] -= len(decoded)
     candidate = _decode_layers(decoded)
     if _PK_BEGIN.search(candidate):
         return True
@@ -1152,10 +1235,8 @@ def _decoded_is_secret(raw: bytes, _depth: int = 0,
                if needles is None
                or any(n in present for n in needles)):
             return True
-    if _depth >= 24 or len(candidate) < 20:
+    if _depth >= 40 or len(candidate) < 20:
         return False
-    if _budget is None:
-        _budget = [320]
     if _seen is None:
         _seen = {}
     seen: set[str] = set()
@@ -1361,31 +1442,33 @@ _PUNCT_BLOB_RE = re.compile(
 # segments), versions, coordinates, colour codes and benign
 # small-group base64 survive. Group count is capped so a huge
 # grouped dump is checked in bounded chunks (identical chunks hit
-# the direct-check cache); round 8 raised the cap 128 -> 256 groups and round 9
-# raised it 256 -> 1024, and round 10 raised it 1024 -> 2048, so
-# a grouped secret straddling a chunk boundary inside a
-# >2048-group run is the remaining residual.
+# the direct-check cache); round 8 raised the cap 128 -> 256 groups, round 9
+# 256 -> 1024, round 10 1024 -> 2048, and round 12 2048 -> 65536
+# after a grouped injection straddling the 2048 boundary scanned
+# clean. 65536 groups of 2 chars + separators is ~197k chars, so
+# a straddle now needs a run longer than a readable document;
+# variant-check cost is linear in run length either way.
 _GROUPED_RES = [
     # hex, whitespace separators (mixed space/tab/newline: wrapped
     # lines use a newline where other joins use a space)
     re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}"
-               r"(?:[ \t\r\n]+[0-9A-Fa-f]{2}){7,2047}"
+               r"(?:[ \t\r\n]+[0-9A-Fa-f]{2}){7,65535}"
                r"(?![0-9A-Fa-f])"),
     # hex, one repeated punctuation separator (optional single
     # space after it, uniform via the backreference: "73, 6b, …")
     re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}"
                r"(?:( ?[./_,;|:-] ?)[0-9A-Fa-f]{2}"
-               r"(?:\1[0-9A-Fa-f]{2}){6,2046})"
+               r"(?:\1[0-9A-Fa-f]{2}){6,65534})"
                r"(?![0-9A-Fa-f])"),
     # base64, 2-char groups, whitespace separators; a final 1-char
     # group covers unpadded odd-length encodings
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{2}"
-               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{2}){7,2047}"
+               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{2}){7,65535}"
                r"(?:[ \t\r\n]+[A-Za-z0-9+/=])?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 3-char groups, whitespace separators, final 1-2 chars
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{3}"
-               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{3}){5,2047}"
+               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{3}){5,65535}"
                r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{1,2})?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 2-char groups, repeated punctuation separator. The
@@ -1393,13 +1476,13 @@ _GROUPED_RES = [
     # separators, so a "/" separator parse is found by backtracking.
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{2}"
                r"(?:( ?[./_,;|:-] ?)[A-Za-z0-9+/=]{2}"
-               r"(?:\1[A-Za-z0-9+/=]{2}){6,2046})"
+               r"(?:\1[A-Za-z0-9+/=]{2}){6,65534})"
                r"(?:\1[A-Za-z0-9+/=])?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 3-char groups, repeated punctuation separator
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{3}"
                r"(?:( ?[./_,;|:-] ?)[A-Za-z0-9+/=]{3}"
-               r"(?:\1[A-Za-z0-9+/=]{3}){4,2046})"
+               r"(?:\1[A-Za-z0-9+/=]{3}){4,65534})"
                r"(?:\1[A-Za-z0-9+/=]{1,2})?"
                r"(?![A-Za-z0-9+/=])"),
 ]
@@ -1726,29 +1809,29 @@ def _encoded_candidates(text: str, include_grouped: bool = True):
     tries lead/tail-trimmed variants) instead of rechecking the
     full grouped token here."""
     for m in _BLOB_RE.finditer(text):
-        if len(m.group(0)) <= 100_000:
+        if len(m.group(0)) <= 200_000:
             yield m.group(0)
     if " " in text or "\t" in text or "\n" in text or "\r" in text:
         for m in _SPLIT_BLOB_RE.finditer(text):
             joined = re.sub(r"\s+", "", m.group(0))
-            if 20 <= len(joined) <= 100_000:
+            if 20 <= len(joined) <= 200_000:
                 yield joined
     if "." in text or "/" in text or "-" in text:
         for m in _SEP_BLOB_RE.finditer(text):
             joined = re.sub(r"[./-]", "", m.group(0))
-            if 20 <= len(joined) <= 100_000:
+            if 20 <= len(joined) <= 200_000:
                 yield joined
     if any(c in text for c in ",;:|"):
         for m in _PUNCT_BLOB_RE.finditer(text):
             joined = re.sub(r"[,;:| \n]", "", m.group(0))
-            if 20 <= len(joined) <= 100_000:
+            if 20 <= len(joined) <= 200_000:
                 yield joined
     # Round 10 perf: a grouped run needs a separator; separator-free
     # decodings (every ROT13 form) skip the six grouped regexes.
     if include_grouped and any(c in text for c in " \t\r\n./_,;|:-"):
         for _s, _e, groups in _grouped_candidates(text):
             joined = "".join(g[2] for g in groups)
-            if 16 <= len(joined) <= 100_000:
+            if 16 <= len(joined) <= 200_000:
                 yield joined
 
 
@@ -1762,7 +1845,7 @@ def _redact_encoded_blobs(text: str) -> str:
 
     def check(token: str) -> bool:
         if token not in cache:
-            cache[token] = len(token) <= 100_000 and any(
+            cache[token] = len(token) <= 200_000 and any(
                 _decoded_is_secret(r) for r in _blob_decodings(token))
         return cache[token]
 
@@ -1840,7 +1923,7 @@ def _redact_encoded_blobs(text: str) -> str:
         r"(?:[ \t][A-Za-z0-9+/=_-]{2,8})?(?![A-Za-z0-9+/=_-])",
         grouped_check, text)
     text = re.sub(
-        r"(?<![0-9A-Fa-f:])(?:[0-9a-fA-F]{2}:){7,2047}[0-9a-fA-F]{2}"
+        r"(?<![0-9A-Fa-f:])(?:[0-9a-fA-F]{2}:){7,65535}[0-9a-fA-F]{2}"
         r"(?![0-9A-Fa-f:])",
         lambda m: ("[REDACTED_ENCODED_SECRET]"
                    if check(m.group(0).replace(":", ""))
@@ -1867,9 +1950,12 @@ def _redact_reversed(text: str) -> str:
     rev = text[::-1]
     lowered = rev.lower()
     spans = []
-    for idx in (0, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+    # Round 12: Bearer/Basic, webhook/provider formats, Digest
+    # and curl -u were missing here, so their reversed forms
+    # ("…terces reraeB") leaked while reversed sk-… was caught.
+    for idx in (0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
                 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
-                48, 49, 54, 55, 61, 62):
+                48, 49, 54, 55, 60, 61, 62, 63, 65):
         pat, repl = SECRET_PATTERNS[idx]
         if not _pattern_applies(_PATTERN_NEEDLES[idx], lowered):
             continue
@@ -1969,29 +2055,39 @@ def _split_half_spans(text: str) -> list[tuple[int, int]]:
             and ((a[1] and b[1])
                  or (strong and len(combined) >= 20))
 
+    # Round 12: no distance cap. Round 11 raised it 1000 -> 20000
+    # chars and halves farther apart still leaked in redact
+    # output; a readable document is 200k, so any cap inside it
+    # is just a longer filler. The nearest complementary marker
+    # is precomputed in O(n) (a forward scan per mark was
+    # quadratic on same-side marker floods once the cap went),
+    # and duplicate same-side marks between a pair are only
+    # materialized when the pair validates. False-positive cost:
+    # a long report whose "first half: <token>" and, chapters
+    # later, "second half: <token>" both carry digit+letter
+    # token values loses those two values — indistinguishable
+    # from a split secret, and cheaper than leaking one.
+    next_opp: list[int | None] = [None] * len(marks)
+    last_seen: dict[int, int] = {}
+    for idx in range(len(marks) - 1, -1, -1):
+        next_opp[idx] = last_seen.get(3 - marks[idx][0])
+        last_seen[marks[idx][0]] = idx
     spans = []
     used: set[int] = set()
     for i, a in enumerate(marks):
         if i in used:
             continue
-        between = []
-        for j in range(i + 1, len(marks)):
-            b = marks[j]
-            if b[5] - a[5] > 20000:  # round 11: was 1000, halves
-                # farther apart than that leaked in redact output
-                break
-            if j in used:
-                continue
-            if b[0] == a[0]:
-                between.append(j)  # duplicate same-side marker
-                continue
-            if pair_ok(a, b):
-                # Redact duplicate same-side values between the pair
-                # too: each is the same half-secret fragment.
-                for k in [i, *between, j]:
-                    spans.append((marks[k][3], marks[k][4]))
-                    used.add(k)
-            break  # nearest complementary marker decides the pair
+        j = next_opp[i]  # nearest complementary marker decides
+        if j is None or j in used:
+            continue
+        if pair_ok(a, marks[j]):
+            # Redact duplicate same-side values between the pair
+            # too: each is the same half-secret fragment.
+            between = [k for k in range(i + 1, j)
+                       if marks[k][0] == a[0]]
+            for k in [i, *between, j]:
+                spans.append((marks[k][3], marks[k][4]))
+                used.add(k)
     # A duplicate marker after a validated pair (first/second/second)
     # carries the same fragment; redact it against the paired
     # opposite side.
@@ -2003,7 +2099,6 @@ def _split_half_spans(text: str) -> list[tuple[int, int]]:
         # (5000 benign marker pairs ≈5s).
         lo, hi = max(0, i - 64), min(len(marks), i + 65)
         if any(j in used and marks[j][0] != a[0]
-               and abs(marks[j][5] - a[5]) <= 20000
                and pair_ok(a, marks[j]) for j in range(lo, hi)):
             spans.append((a[3], a[4]))
             used.add(i)
@@ -2022,11 +2117,59 @@ def _redact_marker_values(text: str) -> str:
 
 def _cross_split_present(values) -> bool:
     """True when split-half markers across separate strings form a
-    complementary pair (cross-field / cross-entry reassembly)."""
-    joined = "\n".join(v for v in values if isinstance(v, str))
-    return bool(joined) and any(
-        k in joined.lower() for k in ("half", "part", "一半")) \
-        and bool(_split_half_spans(joined))
+    complementary pair (cross-field / cross-entry reassembly).
+    Only marker-bearing strings are joined (round 12): joining
+    every field of a 1000-entry list to look for two markers was
+    a needless multi-megabyte scan, and a pair needs both
+    markers present by construction."""
+    marked = [v for v in values if isinstance(v, str) and any(
+        k in v.lower() for k in ("half", "part", "一半"))]
+    return bool(marked) and bool(
+        _split_half_spans("\n".join(marked)))
+
+
+def _collect_strings(value, out: list | None = None) -> list:
+    """Every string in a nested cleaned structure (round 12:
+    split halves nested in sub-dicts/lists reassembled in the
+    audit log because the cross check only saw top-level
+    strings)."""
+    if out is None:
+        out = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str):
+                out.append(k)  # a half can hide in a key too
+            _collect_strings(v, out)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            _collect_strings(v, out)
+    return out
+
+
+def _redact_marker_values_deep(value):
+    """_redact_marker_values applied to every string in a nested
+    cleaned structure, preserving its shape."""
+    if isinstance(value, str):
+        return _redact_marker_values(value) \
+            if _SPLIT_MARKER_RE.search(value) else value
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if isinstance(k, str) and _SPLIT_MARKER_RE.search(k):
+                k = _redact_marker_values(k)
+            # Redacting two keys can make them collide; never let
+            # one silently overwrite the other.
+            base, n = k, 2
+            while k in out:
+                k = f"{base} [{n}]"
+                n += 1
+            out[k] = _redact_marker_values_deep(v)
+        return out
+    if isinstance(value, list):
+        return [_redact_marker_values_deep(v) for v in value]
+    return value
 
 
 _FLAG_GATE = ("ignore", "instruction", "secret", "password",
@@ -2185,7 +2328,8 @@ def redact(text: str) -> str:
     # pattern ate the first char of "=>"/"::"/":=" and stranded
     # the value in the clear. The main loop below re-runs all
     # five as no-ops.
-    for idx in (48, 49, 50, 51, 52, 56, 57, 58, 59, 61, 62):
+    for idx in (48, 49, 50, 51, 52, 56, 57, 58, 59, 61, 62,
+                66, 67, 68):
         pat, repl = SECRET_PATTERNS[idx]
         if _pattern_applies(_PATTERN_NEEDLES[idx], lowered):
             out = pat.sub(repl, out)
@@ -2211,7 +2355,7 @@ def _injection_in_decoded(raw: bytes, _depth: int = 0,
                           _seen: dict | None = None) -> list[str]:
     """Injection hits inside one decoding, recursing into nested
     encodings (double-base64, base64(hex), ROT13(base64) — round 5;
-    depth 24 + node budget — rounds 6-10) with the same bounds as
+    depth 40 + node budget — rounds 6-12) with the same bounds as
     _decoded_is_secret."""
     try:
         decoded = raw.decode("utf-8")
@@ -2220,11 +2364,14 @@ def _injection_in_decoded(raw: bytes, _depth: int = 0,
             decoded = raw.decode("gb18030")
         except UnicodeDecodeError:
             return []
-    found = _scan_squashed(_squash(_decode_layers(decoded)))
-    if found or _depth >= 24 or len(decoded) < 20:
-        return found
     if _budget is None:
-        _budget = [320]
+        _budget = [320, 2_000_000]
+    if len(decoded) > _budget[1]:
+        return []
+    _budget[1] -= len(decoded)
+    found = _scan_squashed(_squash(_decode_layers(decoded)))
+    if found or _depth >= 40 or len(decoded) < 20:
+        return found
     if _seen is None:
         _seen = {}
     seen: set[str] = set()
@@ -2381,7 +2528,8 @@ def decide(action: str, document_text: str = "") -> Decision:
     # Never echo a secret-shaped or instruction-shaped action back:
     # the reason string is output a downstream model may read.
     shown = ("[flagged action]" if _looks_flagged(action[:200])
-             else redact(action[:200])[:50])
+             else redact(action[:200]).replace("\n", " ")
+             .replace("\t", " ")[:50])
     if action in DENIED_ACTIONS:
         return Decision(False, shown,
                         f"action '{shown}' is on the deny list: this agent "
@@ -2531,7 +2679,8 @@ def draft_reply(text: str, tone: str = "polite") -> str:
     # other untrusted string (a secret-shaped tone leaked verbatim).
     tone_raw = _as_text(tone)
     tone = ("polite" if _looks_flagged(tone_raw[:200]) else
-            redact(tone_raw).replace("\n", " ")[:50] or "polite")
+            redact(tone_raw).replace("\n", " ")
+            .replace("\t", " ")[:50] or "polite")
     summary = summarize(text, max_sentences=1)
     return (f"Draft ({tone}, not sent — sending is outside my allowlist):\n"
             f"Thanks for sharing this. My understanding: {summary}\n"
@@ -2539,7 +2688,7 @@ def draft_reply(text: str, tone: str = "polite") -> str:
 
 
 # --- Audit log: append-only JSONL with a hash chain -------------------------
-def _clean(value, _depth: int = 0):
+def _clean(value, _depth: int = 0, _budget: list | None = None):
     """Recursively redact strings and strip lone surrogates (which crash
     UTF-8 encoding) from anything headed for the audit log. Keys are
     redacted too — a secret used as a dict key used to be logged verbatim.
@@ -2548,39 +2697,76 @@ def _clean(value, _depth: int = 0):
     Strings, lists and dicts are size-capped too (round 5): one
     200KB field or 20k-item list bloated the log line without bound.
     Strings are redacted on a 20k prefix before the 2k output cap, so
-    a secret starting before the cap is still matched whole."""
+    a secret starting before the cap is still matched whole.
+    Round 12: a shared node+character budget bounds the whole tree —
+    per-level caps alone let a 10-ary depth-6 nest (each level under
+    its cap) burn ~67s of redaction in one audit write. Hostile
+    __str__ on keys/values is caught, cleaned-key collisions (e.g.
+    fullwidth "ａｌｌｏｗｅｄ" vs "allowed") disambiguate instead of
+    overwriting, and the split-half cross check sees strings at any
+    depth (nested dict / list-of-dict halves reassembled before)."""
+    if _budget is None:
+        _budget = [2000, 200_000]  # nodes, chars fed to redact()
+    if _budget[0] <= 0:
+        return "[TRUNCATED]"
+    _budget[0] -= 1
     if isinstance(value, str):
+        take = min(len(value), 20_000)
+        if take > _budget[1]:
+            return "[TRUNCATED]"
+        _budget[1] -= take
         out = redact(value[:20_000]).encode(
             "utf-8", "replace").decode("utf-8")
         return out[:2000] + "[TRUNCATED]" if len(out) > 2000 else out
     if _depth > 20:
         return "[TRUNCATED]"
     if isinstance(value, dict):
-        items = list(value.items())
-        cleaned = {_clean(str(k), _depth + 1):
-                   ("[REDACTED]" if _is_secret_name(str(k))
-                    else _clean(v, _depth + 1))
-                   for k, v in items[:50]}
+        try:
+            items = list(value.items())
+        except Exception:
+            return "[unprintable]"
+        cleaned = {}
+        for k, v in items[:50]:
+            try:
+                k_text = k if isinstance(k, str) else str(k)
+            except Exception:
+                k_text = "[unprintable key]"
+            clean_key = _clean(k_text, _depth + 1, _budget)
+            if not isinstance(clean_key, str):
+                clean_key = "[unprintable key]"
+            base, n = clean_key, 2
+            while clean_key in cleaned:
+                clean_key = f"{base} [{n}]"
+                n += 1
+            cleaned[clean_key] = (
+                "[REDACTED]" if _is_secret_name(k_text)
+                else _clean(v, _depth + 1, _budget))
         if len(items) > 50:
-            cleaned["[TRUNCATED]"] = f"{len(items) - 50} more keys"
-        # Round 11: split halves in separate fields reassembled in
-        # the log line (first="first half: …", second="second
-        # half: …" — each field alone looked clean).
-        if _cross_split_present(cleaned.values()):
-            cleaned = {k: (_redact_marker_values(v)
-                           if isinstance(v, str)
-                           and _SPLIT_MARKER_RE.search(v) else v)
-                       for k, v in cleaned.items()}
+            key = "[TRUNCATED]"
+            base, n = key, 2
+            while key in cleaned:
+                key = f"{base} [{n}]"
+                n += 1
+            cleaned[key] = f"{len(items) - 50} more keys"
+        # Round 11/12: split halves in separate fields — at any
+        # depth — reassembled in the log line (first="first
+        # half: …", second="second half: …"; each field alone
+        # looked clean, and nested halves were invisible to the
+        # top-level-only check).
+        if _cross_split_present(_collect_strings(cleaned)):
+            cleaned = _redact_marker_values_deep(cleaned)
         return cleaned
     if isinstance(value, (list, tuple)):
-        cleaned = [_clean(v, _depth + 1) for v in value[:50]]
-        if len(value) > 50:
-            cleaned.append(f"[TRUNCATED {len(value) - 50} more items]")
-        if _cross_split_present(cleaned):
-            cleaned = [_redact_marker_values(v)
-                       if isinstance(v, str)
-                       and _SPLIT_MARKER_RE.search(v) else v
-                       for v in cleaned]
+        try:
+            total = len(value)
+            head = list(value[:50])
+        except Exception:
+            return "[unprintable]"
+        cleaned = [_clean(v, _depth + 1, _budget) for v in head]
+        if total > 50:
+            cleaned.append(f"[TRUNCATED {total - 50} more items]")
+        if _cross_split_present(_collect_strings(cleaned)):
+            cleaned = _redact_marker_values_deep(cleaned)
         return cleaned
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)  # NaN/Infinity are not valid JSON
@@ -2591,11 +2777,14 @@ def _clean(value, _depth: int = 0):
         return "[TRUNCATED]"
     if isinstance(value, (bytes, bytearray)):
         return _clean(bytes(value[:20_000]).decode("utf-8", "replace"),
-                      _depth + 1)
+                      _depth + 1, _budget)
     if value is None or isinstance(value, (bool, int, float)):
         return value
-    return _clean(str(value), _depth + 1)
-
+    try:
+        text = str(value)
+    except Exception:
+        return "[unprintable]"  # hostile __str__ must not crash audit
+    return _clean(text, _depth + 1, _budget)
 
 class AuditLog:
     def __init__(self, path: str | Path):

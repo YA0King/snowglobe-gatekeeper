@@ -83,6 +83,15 @@ def decode_text_bytes(raw: bytes) -> str:
             return raw.decode("utf-16-le", errors="replace")
         if even.count(0) > len(even) * 0.3 and odd.count(0) < len(odd) * 0.05:
             return raw.decode("utf-16-be", errors="replace")
+    # ISO-2022-JP/KR (round 12): ESC designator sequences are
+    # valid ASCII, so strict UTF-8 "succeeded" and returned the
+    # raw escape soup — scanner-blind. The designator names the
+    # encoding outright.
+    if b"\x1b$)C" in raw:
+        return raw.decode("iso2022_kr", errors="replace")
+    if any(seq in raw for seq in (b"\x1b$B", b"\x1b$@", b"\x1b(J",
+                                   b"\x1b(I", b"\x1b$D")):
+        return raw.decode("iso2022_jp", errors="replace")
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -112,14 +121,29 @@ def decode_text_bytes(raw: bytes) -> str:
         # cannot produce from these bytes (it yields rare kanji
         # mojibake); GBK Chinese decoded as Shift-JIS fails strict
         # or yields halfwidth kana, not full kana.
+        # EUC-JP shares the kana rule (round 12): its GB18030
+        # reading keeps the kana but mangles every kanji.
+        jp_candidates = []
+        for enc in ("shift_jis", "euc_jp"):
+            try:
+                jp_candidates.append(raw.decode(enc))
+            except UnicodeDecodeError:
+                pass
+        for cand in jp_candidates:
+            kana = sum(0x3040 <= ord(c) <= 0x30FF for c in cand)
+            if kana >= 3 and kana / max(1, len(cand)) >= 0.15:
+                return cand
+        # Big5 traditional Chinese (round 12): strict decode and
+        # a clear plausibility margin over the GB18030 reading,
+        # so simplified GBK (whose Big5 reading scores close) is
+        # not stolen.
         try:
-            sjis = raw.decode("shift_jis")
+            big5 = raw.decode("big5")
         except UnicodeDecodeError:
-            sjis = None
-        if sjis is not None:
-            kana = sum(0x3040 <= ord(c) <= 0x30FF for c in sjis)
-            if kana >= 3 and kana / max(1, len(sjis)) >= 0.15:
-                return sjis
+            big5 = None
+        if big5 is not None and \
+                _decode_score(big5) > _decode_score(gb_text) + 0.5:
+            return big5
         # EUC-KR Korean vs GBK Chinese is genuinely ambiguous by
         # charset statistics (each decodes as the other's script),
         # so let the gate decide: if the EUC-KR reading carries a
@@ -133,17 +157,60 @@ def decode_text_bytes(raw: bytes) -> str:
             euckr = None
         if euckr is not None and euckr != gb_text:
             hangul = sum(0xAC00 <= ord(c) <= 0xD7A3 for c in euckr)
-            if hangul / max(1, len(euckr)) >= 0.3:
-                try:
-                    from agent import redact, scan
+            non_ascii = sum(ord(c) > 127 for c in euckr)
+            try:
+                from agent import redact, scan
+
+                def _flagged(t: str) -> bool:
                     # redact() alone differing is not enough: NFKC
                     # punctuation folding differs on ordinary GBK
                     # text too. Require an actual flag/marker.
-                    if scan(euckr) or "[REDACTED" in redact(euckr):
-                        return euckr
-                except Exception:
-                    pass
+                    return bool(scan(t)) or "[REDACTED" in redact(t)
+            except Exception:
+                _flagged = lambda t: False  # noqa: E731
+            if hangul / max(1, len(euckr)) >= 0.3 and _flagged(euckr):
+                return euckr
+            # Benign Korean (round 12): real EUC-KR is ~all hangul
+            # among non-ASCII (ratio 1.00 measured); GBK misread
+            # as EUC-KR mixes hanzi in (0.38-0.56). A flagged
+            # GB18030 reading still wins — never trade a flagged
+            # reading for a clean-looking one.
+            if hangul >= 8 and non_ascii and \
+                    hangul / non_ascii >= 0.8 and not _flagged(gb_text):
+                return euckr
         return gb_text
+    # Russian CP1251/KOI8-R (round 12): GB18030 fails on these
+    # bytes and latin-1 mojibake blinded the scanner. Both
+    # single-byte Cyrillic encodings decode any bytes, so pick by
+    # vowel ratio among Cyrillic letters (correct reading ~0.37
+    # measured, cross-reading 0.25-0.32); a flagged reading wins
+    # over the statistic. Only when Cyrillic dominates the
+    # high bytes, so Western latin-1 text is not stolen.
+    high = [b for b in raw if b >= 0x80]
+    # Adjacency: Cyrillic words are runs of high bytes; Western
+    # accents are isolated single high bytes between ASCII letters
+    # (café), and cp1251 maps every one of them to a Cyrillic
+    # letter, so dominance alone steals latin-1 text.
+    adjacent = sum(1 for i, b in enumerate(raw) if b >= 0x80 and (
+        (i and raw[i - 1] >= 0x80)
+        or (i + 1 < len(raw) and raw[i + 1] >= 0x80)))
+    if len(high) >= 8 and adjacent >= 0.5 * len(high):
+        readings = {}
+        for enc in ("cp1251", "koi8_r"):
+            text = raw.decode(enc)
+            cyr = [c for c in text if 0x400 <= ord(c) <= 0x4FF]
+            if len(cyr) >= 0.8 * len(high):
+                vowels = sum(c.lower() in "аеёиоуыэюя" for c in cyr)
+                readings[enc] = (vowels / max(1, len(cyr)), text)
+        if readings:
+            try:
+                from agent import redact, scan
+                for _ratio, text in readings.values():
+                    if scan(text) or "[REDACTED" in redact(text):
+                        return text
+            except Exception:
+                pass
+            return max(readings.values())[1]
     # Latin-1 never fails and preserves Western text (café) that
     # UTF-8-with-replacement used to mangle into U+FFFD.
     return raw.decode("latin-1")
@@ -163,6 +230,17 @@ def _validate_gateway(url: str) -> str:
     if parts.username or parts.password or parts.query or parts.fragment:
         raise ConnectorNotReady(
             "gateway URL must not carry credentials, query or fragment")
+    if "%" in parts.netloc:
+        # Percent-encoded host (round 12): resolvers/gateways
+        # disagree on %65vil.example vs evil.example, and an
+        # encoded @ or : in the netloc re-splits userinfo/host.
+        raise ConnectorNotReady("gateway URL host contains '%'")
+    if re.search(r"%(?:[01][0-9a-f]|7f)", parts.path, re.I):
+        # Encoded control chars in the base path (%00/%0a…):
+        # a gateway that decodes before routing/logging sees a
+        # different path than the one validated here.
+        raise ConnectorNotReady(
+            "gateway URL path contains encoded control characters")
     try:
         _ = parts.port  # raises on :99999 / :abc, accepted before
     except ValueError as exc:
@@ -451,9 +529,21 @@ class MockBoxClient:
         if not q or "[redacted" in q:
             return []
         limit = self._clamp(limit, 20)
-        return [e for e in self.list_folder(limit=10_000)
-                if q in _strip_markers(
-                    redact(self._files[e["id"]])).casefold()][:limit]
+        # Round 12: match the redacted file name too (a name-only
+        # hit used to be invisible), stop as soon as the limit is
+        # met, and cap the scan — redacting every file to answer
+        # one query was 0.82s at 2000 files and unbounded beyond.
+        # Files past the scan cap are a documented residual.
+        hits = []
+        for entry in self.list_folder(limit=2000):
+            if len(hits) >= limit:
+                break
+            name = _strip_markers(
+                redact(entry["name"])).casefold()
+            if q in name or q in _strip_markers(
+                    redact(self._files[entry["id"]])).casefold():
+                hits.append(entry)
+        return hits
 
     def read_file_text(self, file_id: str, max_bytes: int = 200_000) -> str:
         return self._files[file_id][:_clamp_bytes(max_bytes)]

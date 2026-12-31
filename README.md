@@ -329,3 +329,37 @@ non-uniform whitespace-joined trailing letters chunks beyond the
 first. Redeployed to the live Sprite on 2027-01-01 and re-verified:
 acceptance 11/11 (9 hints, no safe_text, send_email refused,
 chain_valid=true, source=box-connector).
+
+### Round-12 hardening (redeployed 2027-01-01)
+
+Quoted-concatenation / line-continuation / template-interpolation
+split secrets and strong-prefix fragment assignments; new injection
+phrasings (no-restrictions persona, reveal initial/original/developer
+instructions, translate/encode/convert/rewrite/paraphrase your
+instructions, repeat/output the words/text above, developer-message
+and higher/top-priority framing — with the trigger gate audited so
+every alternative actually reaches the patterns); nesting depth cap
+24 -> 40 with candidate cap at the 200k document cap, grouped cap
+2048 -> 65536 groups, split-half distance cap removed (O(n)
+precompute), and a character budget on nested decoding; audit
+`_clean` node+character budget (10-ary depth-6 nest ~67s -> <1s),
+hostile `__str__` keys/values, cleaned-key collision disambiguation,
+and deep (nested dict / list-of-dict) split-half cross-check;
+ISO-2022-JP/KR, EUC-JP, Big5, benign EUC-KR and CP1251/KOI8-R
+decoding (flagged readings still win); gateway %-host and
+encoded-control base paths rejected; Mock search matches redacted
+file names with early stop and a 2000-file scan cap; sanitize
+cross-field split halves with truncation after the cross check;
+get_client unexpected-exception stale/mock fallback; auth-throttle
+table and per-IP list bounds. Local suite: 157 tests, all passing,
+including benign controls; poisoned sample still flags 9 hints
+(local acceptance: no safe_text, send_email refused,
+chain_valid=true). Known residuals: nesting of 32+ layers (no
+longer fits a 200k readable document), a grouped secret straddling
+a >65536-group boundary, unmarked split/reversed values,
+non-uniform whitespace-joined trailing letters chunks beyond the
+first, Mock search misses matches past 2000 files, and summarize
+of 4000 benign sentences takes ~6s locally (quantified, not yet
+optimized). This round is redeployed to the live demo (acceptance:
+box-connector source, 9 hints, no safe_text, send_email refused,
+chain_valid=true); it does not claim the project is vulnerability-free.

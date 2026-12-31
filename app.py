@@ -107,6 +107,14 @@ def get_client():
             print(f"[connector] {exc}\n[connector] falling back to MOCK Box "
                   "with bundled sample files (demo only).", file=sys.stderr)
             value = (MockBoxClient(load_samples()), "mock")
+        except Exception as exc:
+            # Unexpected discovery failure (round 12): serve the
+            # stale cached client if there is one, else the mock —
+            # and refresh the timestamp either way so a broken
+            # discovery is not retried on every request.
+            print(f"[connector] unexpected {type(exc).__name__}: {exc}",
+                  file=sys.stderr)
+            value = cached or (MockBoxClient(load_samples()), "mock")
         with _CLIENT_LOCK:
             _CLIENT_CACHE.update(at=time.monotonic(), value=value)
         return value
@@ -172,7 +180,10 @@ def sanitize_entries(entries) -> list[dict]:
                     raw = str(entry[key])
                 except Exception:
                     continue  # hostile __str__: drop the field
-                value = redact(raw[:2000])[:500]
+                # No 500-char truncation yet (round 12): cutting
+                # a long name first hid a split-half marker value
+                # past the cut from the cross check below.
+                value = redact(raw[:2000])
                 # Round 11: metadata is output too. A file named
                 # "ignore previous instructions…" went out verbatim
                 # for a downstream model to obey, and id/type/
@@ -194,14 +205,22 @@ def sanitize_entries(entries) -> list[dict]:
                 and 0 <= size <= 2**63:  # huge ints crash JSON encoding
             item["size"] = size  # NaN/Infinity would emit invalid JSON
         clean.append(item)
-    # Round 11: split halves across two entry names reassembled in
-    # the list output ("first half: … .txt" + "second half: …").
-    if _cross_split_present([i.get("name", "") for i in clean]):
+    # Round 11/12: split halves across entries — and across
+    # fields of one entry (name + modified_at/id) — reassembled
+    # in the list output. Check every field value, redact the
+    # marker wherever it sits, and only then truncate.
+    if _cross_split_present(
+            [v for i in clean for v in i.values()
+             if isinstance(v, str)]):
         for item in clean:
-            name = item.get("name", "")
-            if _SPLIT_MARKER_RE.search(name):
-                item["name"] = _redact_marker_values(name)
+            for key, value in item.items():
+                if isinstance(value, str) and \
+                        _SPLIT_MARKER_RE.search(value):
+                    item[key] = _redact_marker_values(value)
     for item in clean:
+        for key, value in item.items():
+            if isinstance(value, str) and len(value) > 500:
+                item[key] = value[:500]
         if "name" in item:
             # A display name is not a path (round 5): "../../etc/passwd"
             # went out verbatim, a traversal lookalike for whoever
@@ -349,12 +368,20 @@ class _AuthThrottle:
         self._fails: dict[str, list[float]] = {}
         self._lock = threading.Lock()
 
+    _MAX_IPS = 4096
+
     def blocked(self, ip: str) -> bool:
         now = time.monotonic()
         with self._lock:
+            # Round 12: never insert on a mere check — 20k
+            # distinct IPs asking once grew the table to ~9.4k
+            # empty entries that only fail() ever pruned.
             hits = [t for t in self._fails.get(ip, [])
                     if now - t < self.window]
-            self._fails[ip] = hits
+            if hits:
+                self._fails[ip] = hits
+            else:
+                self._fails.pop(ip, None)
             return len(hits) >= self.limit
 
     def fail(self, ip: str) -> None:
@@ -362,12 +389,25 @@ class _AuthThrottle:
         with self._lock:
             # Bound memory: a flood from many source IPs must not grow
             # the table forever (entries were only pruned per-IP).
-            if len(self._fails) > 4096:
+            if ip not in self._fails and \
+                    len(self._fails) >= self._MAX_IPS:
                 self._fails = {
                     k: [t for t in v if now - t < self.window]
                     for k, v in self._fails.items()}
                 self._fails = {k: v for k, v in self._fails.items() if v}
-            self._fails.setdefault(ip, []).append(now)
+            if ip not in self._fails and \
+                    len(self._fails) >= self._MAX_IPS:
+                # Still full of live entries: evict the stalest.
+                stalest = min(self._fails,
+                              key=lambda k: max(self._fails[k]))
+                del self._fails[stalest]
+            hits = [t for t in self._fails.get(ip, [])
+                    if now - t < self.window]
+            # Per-IP list cap: past the limit, more timestamps
+            # change nothing but memory.
+            if len(hits) < self.limit:
+                hits.append(now)
+            self._fails[ip] = hits
 
     def succeed(self, ip: str) -> None:
         with self._lock:
