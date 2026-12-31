@@ -171,3 +171,43 @@ live: source `box-connector`, 9 injection hints, no `safe_text`,
 returns meeting-notes.txt (Box content search itself returned no
 hits for body-only terms, pre-existing Box-side behaviour). The demo
 video / share post are unchanged (not re-recorded for round 6).
+
+## Round-7 hardening (2026-12-31, redeployed)
+
+A seventh self-audit round fixed, locally: injection trigger verbs
+the scan gate silently blocked (discard/drop/abandon/never-mind/
+no-restrictions persona forms and 别管/抛开/没有限制/系统 forms),
+filler and line/paragraph-separator invisibles (including the
+NFKC target U+1160), small-capital/IPA confusables (ꜱ/ɑ/ɪ) and
+dash variants, accent-folded redaction spans (only the matched
+span is replaced, accented prose stays intact), bounded multi-layer
+decoding of mixed HTML-entity / percent / backslash encodings,
+invalid/control percent bytes kept literal instead of eating the
+token tail, encoding nesting depth cap raised 4 → 8 (9 nested
+base64 layers verified in tests), cross-layer token memoization,
+a private-key dash-run regex DoS, preserved `%XX` inside token
+bodies, uniform 2/3-char grouped hex/base64 (decode-verified in
+redact, scan and nested checks), explicit split-half markers
+(`first half: … second half: …`, `part 1/2 … part 2/2 …`,
+一半是…另一半是…), space/tab-separated `sk` bodies, grouped bodies
+with multiple trailing letters-only chunks (`…90ab cdef ghij` /
+`…90ab.cdef.ghij` — uniform, punctuation-joined and comma-list
+tails eaten, the following sentence preserved), and the early
+round-7 token variants (no-separator prefix, parenthesized-letter
+prefix, explicitly reversed values). Local suite: 97 tests, all
+passing, including benign controls (MAC/UUID/version/coordinates/
+colour codes, benign grouped base64, accent and language-code
+prose, 8-layer benign nesting) and the poisoned sample still
+flagging 9 injection hints. Known residuals, pinned in
+`tests/test_hardening_round7.py`: nesting of 10+ layers, a split
+or reversed value with no explicit marker, a grouped secret
+straddling a chunk boundary inside a >128-group run, and
+non-uniform whitespace-joined trailing letters chunks beyond the
+first (indistinguishable from prose after a secret); the benign
+sentence "The new instructions for onboarding…" still trips the
+`new instructions` hint (pre-existing, not new in round 7). This
+round is **redeployed** — the live Sprite runs this round-7
+build (97 tests), re-verified live on 2026-12-31 (acceptance
+11/11: box-connector source, 9 hints, no safe_text,
+send_email refused, chain_valid=true). The demo video is
+unchanged.

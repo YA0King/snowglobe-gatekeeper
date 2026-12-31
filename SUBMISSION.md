@@ -50,3 +50,17 @@ redacted and refused.
   post-filtering; live re-verified source `box-connector`, 9 hints,
   `send_email` denied, `chain_valid: true`, search works).
   Demo video not re-recorded for round 6.
+- [x] Round-7 hardening done locally 2026-12-31 (97 local tests
+  passing; discard/never-mind/no-restrictions injection triggers,
+  filler/separator invisibles, confusable/dash/accent spans,
+  mixed multi-layer decoding, literal invalid/control percent
+  bytes, nesting depth cap 8, grouped 2/3-char encodings,
+  split-half markers, space/tab `sk` bodies, grouped bodies with
+  multiple trailing letters-only chunks; poisoned doc still
+  9 hints). **Redeployed** — live Sprite runs this round-7
+  build, re-verified live 2026-12-31 (acceptance 11/11). Known
+  residuals: 10+-layer nesting, unmarked split/reversed values,
+  grouped secret straddling a >128-group chunk boundary,
+  non-uniform whitespace-joined trailing letters chunks beyond
+  the first.
+  Demo video not re-recorded for round 7.

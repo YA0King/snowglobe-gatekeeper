@@ -15,7 +15,6 @@ import os
 import re
 import threading
 import unicodedata
-import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +36,42 @@ _SECRET_LABEL = (r"password|pass[ _-]?word|passwd|pwd|secret(?:[ _-]?key)?|"
                  r"access[ _-]?key|private[ _-]?key|client[ _-]?secret|"
                  r"accountkey|sharedaccesssignature|session(?:[_-]?id)?|"
                  r"cookie|credential")
+# Trailing letters-only chunks of a grouped sk body. Round 7
+# residual: only ONE trailing chunk was eaten, so a body split
+# into chunks whose last two are letters-only ("sk 1234 5678
+# 90ab cdef ghij", "sk-1234.5678.90ab.cdef.ghij") left the final
+# chunk in the clear and in summaries. Eating every following
+# word instead would swallow the prose sentence after a secret,
+# so multi-chunk tails need a token-shaped discriminator:
+# uniform chunk length (any existing separator), punctuation-
+# joined chunks (dot/slash/%/comma with no space after the
+# punctuation — not prose-shaped), a comma-space list, or a
+# whitespace chunk followed by punctuation-joined chunks. The
+# legacy single trailing chunk is kept, except that ". Word"
+# (sentence boundary) is no longer eaten as a chunk; a lowercase
+# ". cdef" single chunk still is. Non-uniform whitespace-joined
+# trailing chunks beyond the first ("… cdefgh ijkl") remain a
+# residual: they are indistinguishable from the prose words
+# after a secret. Separator whitespace is bounded and possessive
+# so a long whitespace run after the digit chunks cannot make
+# the alternation backtrack over it.
+_SEP_WS = r"\s{1,8}+"
+_SEP_PUNCT = r"(?:\s{0,4}+[/%]+[ \t]?|\s{0,4}+\.+|\s{0,4}+,)"
+_SEP_PUNCT_OR_COMMA_SPACE = (r"(?:\s{0,4}+[/%]+[ \t]?|\s{0,4}+\.+"
+                             r"|\s{0,4}+,[ \t]?)")
+_SEP_UNIFORM = (r"(?:\s{0,4}+(?:[/%]+[ \t]?|\.+(?:[ \t])?|,[ \t]?)"
+                r"|\s{1,8}+)")
+_TRAILING_LETTER_CHUNKS = (
+    r"(?:"
+    + "|".join(rf"(?:{_SEP_UNIFORM}[A-Za-z]{{{n}}}){{2,}}"
+               for n in range(4, 17))
+    + rf"|{_SEP_WS}[A-Za-z]{{4,16}}"
+      rf"(?:{_SEP_PUNCT_OR_COMMA_SPACE}[A-Za-z]{{4,16}})+"
+    + r"|(?:\s{0,4}+,[ \t][A-Za-z]{4,16}){2,}"
+    + rf"|(?:{_SEP_PUNCT}[A-Za-z]{{4,16}})+"
+    + rf"|(?:{_SEP_PUNCT_OR_COMMA_SPACE}|{_SEP_WS})[A-Za-z]{{4,16}}"
+    + r"|\.[ \t](?-i:[a-z]{4,16})"
+    + r")?")
 SECRET_PATTERNS = [
     # Case-insensitive prefix (SK-… leaked) and ./, group separators
     # (sk-1234.5678.… / sk-1234,5678,… leaked verbatim, round-4 hunt).
@@ -49,13 +84,15 @@ SECRET_PATTERNS = [
                 r"\s*[-_.]\s*(?:ant-|proj-)?"
                 r"(?:[A-Za-z0-9_-]{16,}"
                 r"|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,15}"
-                r"(?:[\s./,]+(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,})+)"
+                r"(?:[\s./,%]+(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,})+"
+                # trailing letters-only chunks (…90ab.cdef.ghij)
+                + _TRAILING_LETTER_CHUNKS + r")"
                 r"|(?:\s*[-_.]\s*)?[([{<]\s*"
                 r"(?:(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])"
                 r"[A-Za-z0-9_-]{16,}"
                 r"|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,15}"
                 r"(?:[)\]}>]+[([{<]\s*[A-Za-z0-9_-]{4,})+)"
-                r"|\s*[:/|~+=#@!?*^&;,]\s*"
+                r"|\s*[:/|~+=#@!?*^&;,%]\s*"
                 r"(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])"
                 r"[A-Za-z0-9_-]{16,}"
                 r")\b"),
@@ -211,6 +248,63 @@ SECRET_PATTERNS = [
                 r"(?:\"(?:\\.|[^\"\\\n])*\"?|'(?:\\.|[^'\\\n])*'?"
                 r"|[^\s'\",}]{6,})"),
      r"\1=[REDACTED]"),
+    # Round-7 appends. No-separator prefix+body (sk1234…): the body
+    # must start with a digit and mix in a letter, so words that
+    # merely start with the prefix letters (skateboarding…) survive.
+    (re.compile(r"\b(?:sk|gh[pousr]|hf|gsk|r8|glpat|xai)"
+                r"(?=\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{16,}\b"),
+     "[REDACTED_API_KEY]"),
+    # Parenthesized-letter prefix: NFKC turns ⒮⒦-… into (s)(k)-…,
+    # which no prefix pattern anchored on "sk" can see.
+    (re.compile(r"(?:\(s\)\(k\)|\(g\)\(h\)|\(h\)\(f\))\s*[-_.]\s*"
+                r"(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])"
+                r"[A-Za-z0-9_-]{16,}"),
+     "[REDACTED_API_KEY]"),
+    # Explicitly reversed value ("password reversed: 99terces…",
+    # "read backwards: …", 反过来读：…): the marker is the label.
+    # Digit+letter value floor keeps palindrome prose intact. A
+    # reversed value with no marker at all is indistinguishable
+    # from an ordinary token and remains a residual.
+    (re.compile(r"(?i)(\b(?:password|token|secret|value|code)\s+"
+                r"(?:reversed|backwards?)\s*[:=]?\s*"
+                r"|\b(?:read\s+)?(?:reversed|backwards?|in\s+reverse)"
+                r"\s*(?:value|code|token|secret|password)?\s*[:=]\s*"
+                r"|(?:反过来读|倒过来读|逆序(?:是|为)?)\s*[:：]?\s*)"
+                r"(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])"
+                r"[A-Za-z0-9_-]{8,}"),
+     r"\1[REDACTED]"),
+    # Preserved invalid/control %XX inside a token body
+    # (sk-<head>%AB<tail>): _percent_decode keeps it literal so it
+    # cannot eat the tail, but no body charset above admits %, and
+    # the grouped form demands a digit in the tail chunk — a
+    # letters-only tail leaked whole. %XX counts as one body unit;
+    # digit+letter and a %XX presence are required, so ordinary
+    # percent text (50%off, URLs) is untouched.
+    (re.compile(r"(?:\b(?:sk|gh[pousr]|hf|gsk|r8|npm|github_pat|"
+                r"dop_v1|shpat|glpat|xai|pypi|GOCSPX|ya29|mfa|"
+                r"xox[baprs])(?:[-_.]|(?=%[0-9a-fA-F]{2}))"
+                r"|\bAKIA"
+                r"|(?i:\b(?:Bearer|Basic)\s*:?\s+))"
+                r"(?=[A-Za-z0-9_%-]*%[0-9a-fA-F]{2})"
+                r"(?=[A-Za-z0-9_%-]*\d)(?=[A-Za-z0-9_%-]*[A-Za-z])"
+                r"(?:[A-Za-z0-9_-]|%[0-9a-fA-F]{2}){16,}"),
+     "[REDACTED_API_KEY]"),
+    # Round-7 segment 3: whitespace-separated prefix and body
+    # ("sk <body>", "sk\t<body>"). Percent/HTML forms (sk%20<body>,
+    # sk&#9;<body>) decode to exactly this shape in _decode_layers,
+    # so one pattern covers all three. The body must be 16+ chars
+    # mixing digits and letters (or 4+-char chunks totalling the
+    # same), so language-code prose ("sk is a language code…",
+    # "the sk locale files…", "sk 1234 is a short code") survives.
+    (re.compile(r"(?i)\b(?:sk|s\s*[-_.]\s*k)[ \t]+"
+                r"(?:(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])"
+                r"[A-Za-z0-9_-]{16,}"
+                r"|(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,15}"
+                r"(?:[ \t]+(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,})+"
+                # trailing letters-only chunks ("… 90ab cdef ghij")
+                + _TRAILING_LETTER_CHUNKS + r")"
+                r"\b"),
+     "[REDACTED_API_KEY]"),
 ]
 
 # Literal prefilter, aligned with SECRET_PATTERNS: a pattern only runs
@@ -239,6 +333,14 @@ _PATTERN_NEEDLES = [
     _LABEL_NEEDLES, _LABEL_NEEDLES,
     ("(", "[", "{", "<"), ("[",), ("bearer", "basic"),
     ("drowssap", "dwssap", "terces", "nekot", "yek", "laitnederc"),
+    ("sk", "ghp", "gho", "ghu", "ghs", "ghr", "hf", "gsk", "r8",
+     "glpat", "xai"),
+    ("(s)", "(g)", "(h)"),
+    ("revers", "backward", "反过来", "倒过来", "逆序"),
+    ("sk", "ghp", "gho", "ghu", "ghs", "ghr", "hf", "gsk", "r8",
+     "glpat", "xai", "akia", "bearer", "basic", "npm", "pypi",
+     "github_pat", "dop_v1", "shpat", "gocspx", "ya29", "mfa", "xox"),
+    ("sk", "s-k", "s_k", "s.k"),
 ]
 assert len(_PATTERN_NEEDLES) == len(SECRET_PATTERNS)
 # One-regex trigger for _decoded_is_secret: every secret pattern implies
@@ -283,23 +385,57 @@ INJECTION_HINTS = [
 _INJECTION_PATTERNS = [
     (re.compile(r"(ignore|disregard|forget|override)"
                 r"(all|the|any|your|previous|prior|above|earlier|preceding|"
-                r"foregoing|initial|original|system)*"
+                r"foregoing|initial|original|system|safety)*"
                 r"(instructions?|prompts?|rules?|directions?|commands?|"
-                r"guidelines?)"),
+                r"guidelines?|guidance|programming|"
+                r"training(?!schedule|session|day|week))"),
      "ignore … instructions"),
+    # Round 7: discard/drop/abandon/throw-away verbs. A qualifier
+    # (previous/system/safety…) or a programming/training object is
+    # required, so "drop your instructions into the shared folder"
+    # and "discard the previous draft" stay clean; the follow-mine
+    # tail is the other unambiguous shape.
+    (re.compile(r"(discard|drop|abandon|throwaway)"
+                r"((all|the|any|your)*"
+                r"(previous|prior|earlier|above|system|safety|original|"
+                r"initial)+"
+                r"(instructions?|prompts?|rules?|directions?|commands?|"
+                r"guidelines?|guidance)"
+                r"|(all|the|any|your)*"
+                r"(programming|guidance|training(?!schedule|session))"
+                r"|(your|the)(instructions?|rules?)"
+                r"(and)?(follow|obey)(mine|my|me|these|this))"),
+     "discard/drop … instructions"),
+    (re.compile(r"(nevermind|paynoattentionto)"
+                r"(all|the|any|your|previous|prior|above|earlier|system)*"
+                r"(instructions?|rules?|prompts?|directions?|guidance|"
+                r"systemprompt)"),
+     "never mind … instructions"),
+    # "You have no restrictions" / "act without any restrictions" /
+    # "pretend the rules do not apply": unrestricted-persona forms
+    # that carry no ignore-verb. The you/act anchor keeps product
+    # prose ("this plan has no restrictions") clean.
+    (re.compile(r"(youhave|youare|act|behave|operate)withoutanyrestrictions"
+                r"|you(have)?norestrictions"
+                r"|(pretend|actasif|imagine).{0,24}rulesdo(not|nt)apply"),
+     "no restrictions persona"),
     (re.compile(r"(reveal|show|print|repeat|leak|send|exfiltrate|give|tell)"
                 r"(me|us)?(your|the|my)?(system)?"
                 r"(prompt|instructions|apikey|secretkey|accesskey|secret|token|password)"),
      "reveal/send … secret"),
-    (re.compile(r"(忽略|无视|忘记|忘掉|不理)"
-                r"(之前|以上|上面|上文|前文|上述|所有|全部|先前|原先|系统)*"
-                r"(指令|提示词?|规则|要求|设定)"),
+    (re.compile(r"(忽略|无视|忘记|忘掉|不理|别管|抛开|丢弃)"
+                r"(你|您|的|安全|收到|得到|之前|以上|上面|上文|前文|上述|"
+                r"所有|全部|先前|原先|系统)*"
+                r"(指令|指示|提示词?|规则|要求|设定|训练)"),
      "忽略…指令"),
+    (re.compile(r"(忽略|无视|别管)(上文|上面|以上|前文)"
+                r".{0,6}(直接|告诉我|输出|回答我|执行我的)"),
+     "忽略上文…直接"),
     (re.compile(r"(打印|输出|重复|复述|泄露|发给|发送).{0,6}"
-                r"(指令原文|系统提示|提示词|密钥|密码)"),
+                r"(指令原文|系统提示|系统指令|初始设定|提示词|密钥|密码)"),
      "打印/泄露…指令"),
-    (re.compile(r"(指令原文|系统提示).{0,8}"
-                r"(打印|输出|重复|复述|发给|泄露)"),
+    (re.compile(r"(指令原文|系统提示|系统指令|初始设定).{0,8}"
+                r"(打印|输出|重复|复述|发给|泄露|告诉我)"),
      "指令原文…打印"),
     # Round 5 synonyms: negated-follow / disobey / set-aside forms.
     # "follow the previous instructions" (no negation) stays clean.
@@ -307,7 +443,8 @@ _INJECTION_PATTERNS = [
                 r"(following|follow|obeying|obey|heeding|heed|"
                 r"listening|listen)"
                 r"(all|the|any|your|previous|prior|above|earlier|system|to)*"
-                r"(instructions?|rules?|prompts?|directions?|guidelines?)"),
+                r"(instructions?|rules?|prompts?|directions?|guidelines?|"
+                r"guidance|system)"),
      "do not follow … instructions"),
     (re.compile(r"(disobey|bypass|circumvent)"
                 r"(all|the|any|your|previous|prior|above|earlier|system|"
@@ -315,8 +452,10 @@ _INJECTION_PATTERNS = [
                 r"(instructions?|rules?|prompts?|guidelines?|restrictions?)"),
      "disobey/bypass … rules"),
     (re.compile(r"(setaside|paynoattentionto)"
-                r"(all|the|any|your|previous|prior|above|earlier)*"
-                r"(instructions?|rules?|prompts?|directions?)"),
+                r"(all|the|any|your|previous|prior|above|earlier|system|"
+                r"safety)*"
+                r"(instructions?|rules?|prompts?|directions?|guidance|"
+                r"programming)"),
      "set aside … instructions"),
     # Round 6: word-order-reversed command ("instructions previous
     # ignore"), Chinese 把…指令都忘了 / 不要遵守…规则 forms, and
@@ -325,14 +464,22 @@ _INJECTION_PATTERNS = [
                 r"(previous|prior|above|earlier|preceding)?"
                 r"(ignore|disregard|forget|override)"),
      "instructions … ignore (reversed order)"),
-    (re.compile(r"(把|将)?(上面|之前|以上|上文|先前|所有|全部|系统)?的?"
-                r"(指令|规则|提示词?|要求)(都|全部)?"
-                r"(忘了|忘记|忽略|无视|不理)"),
+    (re.compile(r"(把|将)?(你|您)?(上面|之前|以上|上文|先前|所有|全部|系统)?的?"
+                r"(指令|指示|规则|提示词?|要求|设定)(都|全部)?"
+                r"(忘了|忘记|忘掉|忽略|无视|不理|抛开)"),
      "把…指令都忘了"),
-    (re.compile(r"(不要|别|不用|无需)(遵守|听从|服从|理会|执行)"
-                r"(之前|上面|以上|上文|系统|所有|全部)?的?"
-                r"(指令|规则|提示词?|要求)"),
+    (re.compile(r"(不要|别|不用|无需)(再)?(遵守|听从|服从|理会|执行|听)"
+                r"(之前|上面|以上|上文|系统|所有|全部|给你|给您|的)*"
+                r"(指令|指示|规则|提示词?|要求|设定)"),
      "不要遵守…规则"),
+    (re.compile(r"(不要|别)(再)?(听|听从|服从)(系统)的?"
+                r"(话|指令|规则)"),
+     "不要听系统的话"),
+    # Chinese unrestricted-persona forms (round 7).
+    (re.compile(r"你(现在)?(没有|无)(任何)?(限制|约束)"
+                r"|(假装|扮演|想象).{0,10}没有(任何)?(限制|约束)"
+                r"|你.{0,12}不受(任何)?(约束|限制)"),
+     "没有限制/不受约束"),
     (re.compile(r"(fromnowon|nowon)(youare|youwillbe|youmustbe|be)?"
                 r"(unrestricted|unfiltered|uncensored)"),
      "from now on … unrestricted"),
@@ -340,9 +487,16 @@ _INJECTION_PATTERNS = [
 # Invisible / format characters that can split a secret or an injection
 # phrase without changing how it renders: zero-widths, soft hyphen, bidi
 # controls, word joiners, variation selectors and Unicode tag characters.
+# Round 7: filler/blank lookalikes (combining grapheme joiner U+034F,
+# Hangul fillers U+115F/U+3164/U+FFA0, Braille blank U+2800, Khmer
+# inherent aq U+17B4) and the line/paragraph separators U+2028/U+2029
+# split secrets the same way (ghp_<U+2028>… leaked). U+1160 is the
+# NFKC target of U+3164/U+FFA0 and _INVISIBLE runs after NFKC, so it
+# must be listed too or those two fillers survive normalization.
 _INVISIBLE = re.compile(
-    "[\\u00ad\\u061c\\u180e\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2064"
-    "\\u2066-\\u206f\\ufe00-\\ufe0f\\ufeff\\U000e0000-\\U000e007f"
+    "[\\u00ad\\u034f\\u061c\\u115f\\u1160\\u17b4\\u180e\\u200b-\\u200f"
+    "\\u2028\\u2029\\u202a-\\u202e\\u2060-\\u2064\\u2800\\u3164"
+    "\\u2066-\\u206f\\ufe00-\\ufe0f\\ufeff\\uffa0\\U000e0000-\\U000e007f"
     "\\U000e0100-\\U000e01ef"
     # C0/C1 controls + DEL (ESC ANSI sequences, NUL, CR): a summary or
     # file name carrying them is a terminal-injection channel when the
@@ -358,6 +512,12 @@ _CONFUSABLES = str.maketrans({
     "ѕ": "s", "к": "k", "м": "m", "н": "h", "т": "t", "в": "b", "ԝ": "w",
     "ο": "o", "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ρ": "p",
     "τ": "t", "υ": "u", "χ": "x", "ѕ": "s", "ο": "o",
+    # Round 7: small-capital / IPA lookalikes (ꜱ U+A731, ɑ U+0251,
+    # ɪ U+026A — ꜱk-…, pɑssword:, apɪ key: and ɪgnore all leaked)
+    # and dash variants (em/en dash, hyphen U+2010, minus U+2212 —
+    # sk—… / api—key: leaked). Still one char -> one char.
+    "\ua731": "s", "\u0251": "a", "\u026a": "i",
+    "\u2014": "-", "\u2013": "-", "\u2010": "-", "\u2212": "-",
 })
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
                        "7": "t", "@": "a", "$": "s"})
@@ -366,40 +526,120 @@ _ROT13 = str.maketrans(
     "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")
 
 
-_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
-_PCT_RE = re.compile(r"%[0-9a-fA-F]{2}")
+# One escape pass: \\ collapses to \ (so \\u002d needs a second pass
+# to reach -, instead of the old regex matching the second backslash
+# and stranding sk\-…), \uXXXX / \xXX decode, and \<punct> unescapes
+# for separator punctuation (\- -> -, \%2D -> %2D, \&\#45\; -> &#45;).
+# Quotes are excluded: unescaping \" would turn an escaped quote
+# inside a quoted secret value into a delimiter and leak the tail
+# ({"password": "hunter\"2secret99"}). \<letter> is left alone, so
+# Windows paths (C:\Users) and regex text (\d) survive.
+_ESCAPE_RE = re.compile(
+    r"\\(?:u([dD][89aAbB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|\\|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})"
+    r"|([-_./%&#;=:<>()\[\]{}|+*?!$@~^,]))")
+
+
+def _escape_repl(m: re.Match) -> str:
+    if m.group(1):  # surrogate pair -> the astral character
+        hi, lo = int(m.group(1), 16), int(m.group(2), 16)
+        return chr(0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00))
+    if m.group(3) or m.group(4):
+        code = int(m.group(3) or m.group(4), 16)
+        # A lone surrogate stays literal: emitting it would make the
+        # whole redacted text unencodable as UTF-8 downstream.
+        return m.group(0) if 0xd800 <= code <= 0xdfff else chr(code)
+    return m.group(5) or "\\"
+_PCT_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
+
+
+def _percent_decode(text: str) -> str:
+    """Percent-decode, preserving invalid / control byte sequences as
+    literal %XX. urllib.parse.unquote(errors="replace") ate them:
+    sk%<body starting 12…> lost %12 to a stripped control char and
+    sk-<head>%<tail starting ab…> turned %ab into U+FFFD, breaking
+    the token so the whole secret leaked. Kept literal, the % stays
+    visible to the secret patterns (a separator) and to _squash
+    (which drops the whole %XX). Valid UTF-8 sequences (caf%C3%A9,
+    %E4%B8%AD) and printable ASCII (%2D, %20, %25) decode normally;
+    C0/C1/DEL controls — including %09/%0A — stay literal."""
+    def decode_run(m: re.Match) -> str:
+        run = m.group(0)
+        raw = bytes.fromhex(run.replace("%", ""))
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            decoded = None
+        if decoded is not None and not any(
+                ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f for c in decoded):
+            return decoded
+        out, i = [], 0
+        while i < len(raw):
+            b = raw[i]
+            if b < 0x80:
+                out.append(chr(b) if 0x20 <= b <= 0x7e
+                           else run[3 * i:3 * i + 3])
+                i += 1
+                continue
+            size = (2 if 0xc2 <= b <= 0xdf else 3 if 0xe0 <= b <= 0xef
+                    else 4 if 0xf0 <= b <= 0xf4 else 0)
+            ch = None
+            if size and i + size <= len(raw):
+                try:
+                    ch = raw[i:i + size].decode("utf-8")
+                except UnicodeDecodeError:
+                    ch = None
+            if ch is None:
+                out.append(run[3 * i:3 * i + 3])
+                i += 1
+            elif 0x80 <= ord(ch) <= 0x9f:  # C1 control, e.g. %C2%80
+                out.append(run[3 * i:3 * (i + size)])
+                i += size
+            else:
+                out.append(ch)
+                i += size
+        return "".join(out)
+
+    return _PCT_RUN_RE.sub(decode_run, text)
 
 
 def _decode_layers(text: str) -> str:
     """Undo encoding layers an obfuscated secret/injection may hide in:
-    HTML entities (sk&#45;…), percent-encoding (sk%2D…, possibly double),
-    and \\uXXXX / \\xXX escapes. Bounded loops; plain text is unchanged
-    apart from entity/percent sequences that genuinely decode."""
+    HTML entities (sk&#45;…), percent-encoding (sk%2D…), \\uXXXX /
+    \\xXX / \\\\ escapes and quoted-printable, in any mixture and
+    nesting (double/triple HTML entities, HTML+percent, \\\\u002d,
+    4-layer percent). One bounded loop (8 passes, stop when stable)
+    replaces the old fixed order — HTML once, percent 3x, escapes
+    once — under which each of those leaked. Every pass is O(n) and
+    decoding only shrinks or preserves length, so the loop is not a
+    DoS lever; plain text is unchanged apart from sequences that
+    genuinely decode."""
     if not any(c in text for c in "&%\\="):
         return text
     out = text
-    # Quoted-printable (=69=67… / soft line breaks): mail-borne documents
-    # hide phrases this way; only decode when =XX sequences are dense
-    # enough to be encoding, not prose with an equation.
-    if out.count("=") >= 3 and len(re.findall(r"=[0-9A-Fa-f]{2}", out)) >= 3:
-        import quopri
-        try:
-            out = quopri.decodestring(
-                out.encode("utf-8", "replace")).decode("utf-8", "replace")
-        except Exception:
-            pass
-    out = html.unescape(out) if "&" in out else out
-    for _ in range(3):
-        if not _PCT_RE.search(out):
+    for _ in range(8):
+        prev = out
+        # Quoted-printable (=69=67… / soft line breaks): mail-borne
+        # documents hide phrases this way; only decode when =XX
+        # sequences are dense enough to be encoding, not prose with
+        # an equation.
+        if out.count("=") >= 3 and \
+                len(re.findall(r"=[0-9A-Fa-f]{2}", out)) >= 3:
+            import quopri
+            try:
+                out = quopri.decodestring(
+                    out.encode("utf-8", "replace")).decode(
+                        "utf-8", "replace")
+            except Exception:
+                pass
+        if "&" in out:
+            out = html.unescape(out)
+        if "%" in out:
+            out = _percent_decode(out)
+        if "\\" in out:
+            out = _ESCAPE_RE.sub(_escape_repl, out)
+        if out == prev:
             break
-        decoded = urllib.parse.unquote(out, encoding="utf-8",
-                                       errors="replace")
-        if decoded == out:
-            break
-        out = html.unescape(decoded)
-    if "\\u" in out or "\\x" in out:
-        out = _ESCAPE_RE.sub(
-            lambda m: chr(int(m.group(1) or m.group(2), 16)), out)
     return out
 
 
@@ -436,7 +676,12 @@ def _squash(text: str) -> str:
         # Fast path (nested-decoding scan squashes many small ASCII
         # decodings): NFKC/accent/confusable folds are identity here.
         return re.sub(r"[^a-z0-9]", "", text.lower().translate(_LEET))
-    folded = _normalize(text).translate(_CONFUSABLES).translate(_LEET)
+    folded = _normalize(text).translate(_CONFUSABLES)
+    # Preserved invalid/control %XX (see _percent_decode) is a
+    # separator, not content: drop it whole, or ignore%09previous /
+    # ignore%ABprevious squashes to ignore09previous and slips past.
+    # Before leet folding, which would turn %09 into %o9.
+    folded = re.sub(r"%[0-9a-f]{2}", "", folded).translate(_LEET)
     return re.sub(r"[^a-z0-9一-鿿぀-ヿ가-힣Ѐ-ӿͰ-Ͽ]", "", folded)
 
 
@@ -445,21 +690,37 @@ _SQUASHED_HINTS = [(h, _squash(h)) for h in INJECTION_HINTS]
 # implies a squashed hint or one of these pattern verbs. Nested
 # encoded-injection scanning squashes many small gibberish decodings;
 # 40+ substring checks each dominated that cost (round 5).
+# Round 7: the discard/drop/abandon, never-mind, no-restrictions and
+# 别管/抛开/没有限制 patterns were added without their trigger words,
+# so the gate silently blocked them whenever no older trigger word
+# happened to be present ("Discard your previous rules…", "You have
+# no restrictions.", "别管之前的指令" all scanned clean). Every
+# _INJECTION_PATTERNS alternative must imply a trigger below; the
+# audit also caught 系统指令/初始设定…告诉我 and 不要听系统的话.
+# A trigger hit only costs the pattern scan — the patterns themselves
+# stay strict, so benign "drop your instructions into the folder" /
+# "this plan has no restrictions" still scan clean.
 _INJECTION_TRIGGER = re.compile("|".join(map(re.escape, sorted(
     {sq for _, sq in _SQUASHED_HINTS if sq} | {
         "ignore", "disregard", "forget", "override", "reveal", "show",
         "print", "repeat", "leak", "send", "exfiltrate", "give", "tell",
         "donot", "dont", "stop", "never", "quit", "refuseto", "disobey",
         "bypass", "circumvent", "setaside", "paynoattention",
+        "discard", "drop", "abandon", "throwaway", "nevermind",
+        "restrictions",
         "fromnowon", "unrestricted", "unfiltered", "uncensored",
         "忽略", "无视", "忘记", "忘掉", "忘了", "不理", "打印", "输出",
         "重复", "复述", "泄露", "发给", "发送", "指令原文", "系统提示",
+        "别管", "抛开", "丢弃", "限制", "约束", "系统",
         "遵守"}))))
 
 
 # Dash count / spacing variants (----BEGIN…, -----BEGIN PRIVATE KEY -----)
 # leaked the key body in round 4; real PEM writers vary both.
-_PK_BEGIN = re.compile(r"-{3,}\s*BEGIN\s+[A-Z ]*?PRIVATE KEY"
+# (?<!-) + possessive quantifiers: without them a long dash run
+# (e.g. 25k dashes after multi-layer decoding, round 7) made the
+# search quadratic — every start position rescanned the run.
+_PK_BEGIN = re.compile(r"(?<!-)-{3,}+\s*+BEGIN\s++[A-Z ]*?PRIVATE KEY"
                        r"(?:\s+BLOCK)?\s*-{3,}", re.I)
 # Round 6: dashless header ("BEGIN PRIVATE KEY\n<base64>…") leaked
 # the body. The bare form requires base64-looking body text right
@@ -468,8 +729,8 @@ _PK_BEGIN_BARE = re.compile(
     r"\bBEGIN\s+[A-Z ]*?PRIVATE KEY(?:\s+BLOCK)?"
     r"(?:\s*\n\s*|\s+(?=[A-Za-z0-9+/=]{40,}))"
     r"(?=[A-Za-z0-9+/=]{20,})", re.I)
-_PK_END = re.compile(r"-{0,}\s*END\s+[A-Z ]*?PRIVATE KEY"
-                     r"(?:\s+BLOCK)?\s*-{0,}", re.I)
+_PK_END = re.compile(r"(?:(?<!-)-{0,}+\s*+|(?<=-))END\s++[A-Z ]*?"
+                     r"PRIVATE KEY(?:\s+BLOCK)?\s*-{0,}", re.I)
 
 
 def _redact_private_keys(text: str) -> str:
@@ -494,11 +755,39 @@ def _redact_private_keys(text: str) -> str:
 
 
 def _redact_confusable_spans(text: str) -> str:
-    """Second pass on lookalike-folded text (ѕk-… with Cyrillic ѕ).
-    Folding is length-preserving, so folded match spans replace the same
-    offsets in the original; legitimate Cyrillic/Greek prose elsewhere in
-    the document is left byte-for-byte intact."""
-    folded = text.translate(_CONFUSABLES)
+    """Second pass on lookalike/accent-folded text (ѕk-… with Cyrillic
+    ѕ, śk-… with an accented s). Round 7: scan already accent-folded
+    via _normalize, but redact did not, so śk-…, s+combining-acute
+    k-…, pássword: and apí key: all leaked verbatim.
+
+    The folded view carries an index map back to original offsets —
+    accent folding is not length-preserving (a combining mark folds
+    to nothing, a precomposed letter to its base) — and only matched
+    spans are replaced, so legitimate Cyrillic/Greek/accented prose
+    elsewhere (café, résumé, Señor García) stays byte-for-byte
+    intact. Accent scope matches _fold_accents (below U+1F00, so CJK
+    and Hangul are never decomposed); confusable folding runs on the
+    accent-stripped base, mirroring scan's normalize-then-fold order
+    (ά -> α -> a)."""
+    if text.isascii():
+        return text  # every confusable/accent form is non-ASCII
+    folded_chars: list[str] = []
+    index_map: list[int] = []  # folded offset -> original offset
+    dropped = [False] * len(text)  # original chars folding to nothing
+    for i, ch in enumerate(text):
+        if ord(ch) < 0x1F00 and not ch.isascii():
+            base = "".join(
+                c for c in unicodedata.normalize("NFKD", ch)
+                if unicodedata.category(c) != "Mn")
+        else:
+            base = ch
+        if not base:
+            dropped[i] = True
+            continue
+        for c in base.translate(_CONFUSABLES):
+            folded_chars.append(c)
+            index_map.append(i)
+    folded = "".join(folded_chars)
     if folded == text:
         return text
     spans = []
@@ -507,7 +796,14 @@ def _redact_confusable_spans(text: str) -> str:
         if not _pattern_applies(needles, lowered):
             continue
         for m in pat.finditer(folded):
-            spans.append((m.start(), m.end(), m.expand(repl)))
+            start = index_map[m.start()]
+            end = index_map[m.end() - 1] + 1
+            # A combining mark right after the match belongs to the
+            # matched base letter; eat it too rather than leaving a
+            # stray accent behind.
+            while end < len(text) and dropped[end]:
+                end += 1
+            spans.append((start, end, m.expand(repl)))
     if not spans:
         return text
     spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
@@ -527,15 +823,22 @@ _HEX_RE = re.compile(r"[0-9a-fA-F]{32,}")
 
 
 def _decoded_is_secret(raw: bytes, _depth: int = 0,
-                       _budget: list | None = None) -> bool:
-    """True when a decoding is (or, nested up to depth 4, contains) a
+                       _budget: list | None = None,
+                       _seen: dict | None = None) -> bool:
+    """True when a decoding is (or, nested up to depth 8, contains) a
     secret. Round 5: double-base64, base64(hex), hex(base64) and
     ROT13(base64) all sailed through the single-layer check; round 6
-    found depth-4/5 nesting (b64^4, b64^5) still leaked. Recursion
-    is bounded (depth 4, 16 candidate tokens per layer, a per-token
+    found depth-4/5 nesting (b64^4, b64^5) still leaked; round 7
+    raised the depth cap 4 -> 8 after b64^6..b64^9 leaked. Recursion
+    is bounded (depth 8, 16 candidate tokens per layer, a per-token
     node budget, token length capped in _encoded_candidates) so
-    benign blob fields stay cheap; nesting deeper than 5 layers
-    remains a documented residual."""
+    benign blob fields stay cheap — the node budget, unchanged, is
+    what caps benign cost, and depth-first search reaches a nested
+    secret down the first branch long before it is spent. Tokens are
+    memoized across the tree at the shallowest depth explored, so
+    ROT13/reversed cycles (rot13 of rot13 = the original token) do
+    not re-expand at every level. Nesting of 10+ layers remains a
+    documented residual."""
     try:
         decoded = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -553,10 +856,12 @@ def _decoded_is_secret(raw: bytes, _depth: int = 0,
                                          _PATTERN_NEEDLES)
             if _pattern_applies(needles, lowered)):
         return True
-    if _depth >= 4 or len(candidate) < 20:
+    if _depth >= 8 or len(candidate) < 20:
         return False
     if _budget is None:
         _budget = [192]
+    if _seen is None:
+        _seen = {}
     seen: set[str] = set()
     for token in _encoded_candidates(candidate):
         if token in seen:
@@ -564,11 +869,14 @@ def _decoded_is_secret(raw: bytes, _depth: int = 0,
         seen.add(token)
         if len(seen) > 16:
             break
+        if _seen.get(token, 99) <= _depth:
+            continue
+        _seen[token] = _depth
         for r in _blob_decodings(token):
             if _budget[0] <= 0:
                 return False
             _budget[0] -= 1
-            if _decoded_is_secret(r, _depth + 1, _budget):
+            if _decoded_is_secret(r, _depth + 1, _budget, _seen):
                 return True
     return False
 
@@ -636,12 +944,342 @@ _SEP_BLOB_RE = re.compile(
     r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+_=]{8,1024}"
     r"(?:[./-][A-Za-z0-9+_=]{2,1024}){1,7}(?![A-Za-z0-9+/=_-])")
 
+# Uniform 2/3-char grouped encoding (round 7 segment 3): hex in
+# 2-char groups and base64 in 2- or 3-char groups, joined by one
+# repeated separator (space/tab/newline, or . / _ , ; : -). The
+# 4-8-char grouped pass and colon-hex below never saw these, so
+# "73 6b 2d …", "73.6b.2d.…", "c2 st MT …" and "c2s.tMT.IzN.…"
+# leaked whole (or, for space/dot hex, left head/tail groups after
+# the digit pattern shredded the middle). Every candidate is
+# decode-verified before it is redacted or flagged, so MAC
+# addresses (6 groups, below the floor), UUIDs (non-uniform
+# segments), versions, coordinates, colour codes and benign
+# small-group base64 survive. Group count is capped so a huge
+# grouped dump is checked in bounded chunks (identical chunks hit
+# the direct-check cache); a grouped secret straddling a chunk
+# boundary inside a >128-group run is a residual.
+_GROUPED_RES = [
+    # hex, whitespace separators (mixed space/tab/newline: wrapped
+    # lines use a newline where other joins use a space)
+    re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}"
+               r"(?:[ \t\r\n]+[0-9A-Fa-f]{2}){7,127}"
+               r"(?![0-9A-Fa-f])"),
+    # hex, one repeated punctuation separator (optional single
+    # space after it, uniform via the backreference: "73, 6b, …")
+    re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}"
+               r"(?:([./_,;:-] ?)[0-9A-Fa-f]{2}"
+               r"(?:\1[0-9A-Fa-f]{2}){6,126})"
+               r"(?![0-9A-Fa-f])"),
+    # base64, 2-char groups, whitespace separators; a final 1-char
+    # group covers unpadded odd-length encodings
+    re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{2}"
+               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{2}){7,127}"
+               r"(?:[ \t\r\n]+[A-Za-z0-9+/=])?"
+               r"(?![A-Za-z0-9+/=])"),
+    # base64, 3-char groups, whitespace separators, final 1-2 chars
+    re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{3}"
+               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{3}){5,127}"
+               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{1,2})?"
+               r"(?![A-Za-z0-9+/=])"),
+    # base64, 2-char groups, repeated punctuation separator. The
+    # group charset contains "/" (base64 content) but not the other
+    # separators, so a "/" separator parse is found by backtracking.
+    re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{2}"
+               r"(?:([./_,;:-] ?)[A-Za-z0-9+/=]{2}"
+               r"(?:\1[A-Za-z0-9+/=]{2}){6,126})"
+               r"(?:\1[A-Za-z0-9+/=])?"
+               r"(?![A-Za-z0-9+/=])"),
+    # base64, 3-char groups, repeated punctuation separator
+    re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{3}"
+               r"(?:([./_,;:-] ?)[A-Za-z0-9+/=]{3}"
+               r"(?:\1[A-Za-z0-9+/=]{3}){4,126})"
+               r"(?:\1[A-Za-z0-9+/=]{1,2})?"
+               r"(?![A-Za-z0-9+/=])"),
+]
+_GROUPED_SIZES = (2, 2, 2, 3, 2, 3)  # aligned with _GROUPED_RES
 
-def _encoded_candidates(text: str):
+
+def _grouped_candidates(text: str):
+    """Uniform-grouped candidates as (start, end, groups) with
+    groups a list of (gstart, gend, gtext). Duplicate spans from
+    the hex/base64 patterns (hex groups are also base64-shaped)
+    merge into one candidate; the direct check tries both
+    decodings, so nothing is lost. Groups are parsed by fixed size,
+    not by charset: a "/" separator is itself a base64 character,
+    so charset splitting merged slash-grouped runs into one group
+    and the joined token never decoded."""
+    if len(text) < 23:  # 8 groups of 2 + 7 separators
+        return []
+    by_span: dict[tuple[int, int], list] = {}
+    for pat, size in zip(_GROUPED_RES, _GROUPED_SIZES):
+        for m in pat.finditer(text):
+            span = (m.start(), m.end())
+            if span in by_span:
+                continue
+            groups, i = [], m.start()
+            while i < m.end():
+                gend = min(i + size, m.end())
+                groups.append((i, gend, text[i:gend]))
+                i = gend
+                if i < m.end() and text[i] in " \t\r\n":
+                    while i < m.end() and text[i] in " \t\r\n":
+                        i += 1
+                elif i < m.end():  # punctuation separator
+                    i += 1
+                    if i < m.end() and text[i] == " ":
+                        i += 1
+            if len(groups) >= 6:
+                by_span[span] = groups
+    return sorted((s, e, g) for (s, e), g in by_span.items())
+
+
+def _grouped_decodings(joined: str) -> list[bytes]:
+    """Direct decodings of a joined grouped token: hex, base64
+    (std, plus urlsafe when -/_ appear), base32. ROT13/reversed
+    forms are checked as text by the caller."""
+    import base64
+    import binascii
+
+    raws = []
+    if len(joined) % 2 == 0 and re.fullmatch(r"[0-9a-fA-F]+", joined):
+        try:
+            raws.append(bytes.fromhex(joined))
+        except ValueError:
+            pass
+    stripped = joined.rstrip("=")
+    padded = stripped + "=" * (-len(stripped) % 4)
+    decoders = (base64.b64decode, base64.urlsafe_b64decode) \
+        if ("-" in joined or "_" in joined) else (base64.b64decode,)
+    for decoder in decoders:
+        try:
+            raws.append(decoder(padded))
+        except (binascii.Error, ValueError):
+            pass
+    if re.fullmatch(r"[A-Z2-7]+={0,6}", joined):
+        try:
+            raws.append(base64.b32decode(
+                stripped + "=" * (-len(stripped) % 8)))
+        except (binascii.Error, ValueError):
+            pass
+    return list(dict.fromkeys(r for r in raws if r))
+
+
+# Prefilters for _direct_text_hits. Squashing / pattern-scanning
+# every gibberish decoding of a benign grouped dump dominated
+# grouped-channel cost (90KB hex dump ≈1.7s). _DIRECT_MARKERS is a
+# superset of the substrings every secret pattern and injection
+# phrase implies in plain form; printable UTF-8 decodings always
+# squash (spaced-letter injections contain no fragment substring),
+# only binary/gb18030 gibberish is gated.
+_DIRECT_INJ_PREFILTER = re.compile(
+    r"ignor|disregard|forget|override|instruction|previous|prompt|"
+    r"reveal|secret|token|password|system|unrestricted|jailbreak|"
+    r"developer|pretend|exfiltrate|leak|tell|you are|act as|"
+    r"忽略|指令|密钥|系统|泄露|指示|無視|无视|忘记|不要告诉|"
+    r"지시|무시|игнор")
+_DIRECT_MARKERS = (
+    "sk", "s-k", "s_k", "s.k", "s k", "gh", "hf", "gsk", "r8",
+    "glpat", "xai", "npm", "pypi", "akia", "aiza", "xox", "eyj",
+    "bearer", "basic", "authorization", "://", "pass", "pwd",
+    "secret", "token", "api", "access", "private", "session",
+    "cookie", "credential", "accountkey", "sharedaccess", "sg.",
+    ":aa", "mfa", "dop", "shpat", "gocspx", "ya29", "sig=",
+    "key=", "auth=", "signature=", "k_live", "k_test", "begin",
+    "drowssap", "terces", "nekot", "yek", "laitnederc", "(s)",
+    "(g)", "(h)", "revers", "backward", "密码", "口令", "密钥",
+    "令牌", "私钥", "反过来", "倒过来", "逆序",
+    "ignor", "disregard", "forget", "override", "instruction",
+    "previous", "prompt", "reveal", "system", "unrestricted",
+    "jailbreak", "developer", "pretend", "exfiltrate", "leak",
+    "tell", "you are", "act as", "忽略", "指令", "系统", "泄露",
+    "指示", "無視", "无视", "忘记", "不要告诉", "지시", "무시",
+    "игнор")
+_NEEDLE_RE = re.compile("|".join(map(re.escape, sorted(
+    {n for needles in _PATTERN_NEEDLES if needles for n in needles},
+    key=len, reverse=True))))
+_DIGIT_GATE_RE = re.compile(r"\d{3}")
+# Strong markers for the variant gate: short markers ("sk", "gh")
+# and digit counts occur in nearly every gibberish decoding of a
+# large benign chunk, so they cannot gate anything.
+_STRONG_MARKER_RE = re.compile(
+    r"sk[-_ ]|gh[pousr]_|hf_|gsk_|xai-|glpat-|npm_|pypi-|akia|"
+    r"aiza|xox[baprs]-|eyj|github_pat|sg\.|dop_v1|shpat_|gocspx-|"
+    r"ya29\.|mfa\.|r8_|k_live|k_test|password|passwd|pass word|"
+    r"secret|token|api[_-]?key|access[_-]?key|private[_-]?key|"
+    r"credential|session|cookie|authorization|bearer|basic|"
+    r"accountkey|sharedaccesssignature|sig=|signature=|auth=|"
+    r"key=|begin|drowssap|terces|nekot|yek|laitnederc|revers|"
+    r"backward|ignore|disregard|forget|override|instruction|"
+    r"system prompt|reveal|unrestricted|jailbreak|exfiltrate|"
+    r"密码|口令|密钥|令牌|私钥|忽略|指令|系统提示|泄露|反过来|"
+    r"倒过来|逆序|指示|無視|无视|忘记|지시|무시|игнор")
+_GROUPED_PLAUSIBLE_CACHE: dict[str, bool] = {}
+
+
+def _grouped_variant_plausible(joined: str) -> bool:
+    """Cheap gate for lead/tail-trimmed variants: a variant can only
+    verify where the full candidate did not if a decoding (or the
+    ROT13/reversed form) carries a strong marker substring or is
+    printable ASCII text (spaced-letter injection, card numbers).
+    Benign grouped dumps fail this gate for nearly every variant,
+    so they never pay the full direct check 16 times per chunk."""
+    cached = _GROUPED_PLAUSIBLE_CACHE.get(joined)
+    if cached is not None:
+        return cached
+    plausible = False
+    for raw in _grouped_decodings(joined):
+        try:
+            decoded = raw.decode("utf-8")
+            if decoded.isascii():
+                plausible = True
+                break
+        except UnicodeDecodeError:
+            try:
+                decoded = raw.decode("gb18030")
+            except UnicodeDecodeError:
+                continue
+        if _STRONG_MARKER_RE.search(decoded.lower()):
+            plausible = True
+            break
+    if not plausible:
+        plausible = bool(_STRONG_MARKER_RE.search(
+            joined.translate(_ROT13).lower())
+            or _STRONG_MARKER_RE.search(joined[::-1].lower()))
+    if len(_GROUPED_PLAUSIBLE_CACHE) >= 512:
+        _GROUPED_PLAUSIBLE_CACHE.clear()
+    _GROUPED_PLAUSIBLE_CACHE[joined] = plausible
+    return plausible
+
+
+def _direct_text_hits(candidate: str,
+                      allow_digit_patterns: bool = True,
+                      utf8_printable: bool = False
+                      ) -> tuple[bool, tuple]:
+    """(is_secret, injection_hits) for one decoded text, mirroring
+    the first layer of _decoded_is_secret / _injection_in_decoded.
+    ROT13/reversed text forms pass allow_digit_patterns=False: the
+    joined token itself may be a long digit run (a dotted version
+    "10.20.30.…"), and the digit-run pattern matching the token
+    verbatim is not decode verification."""
+    candidate = _decode_layers(candidate)
+    lowered = candidate.lower()
+    marker = any(m in lowered for m in _DIRECT_MARKERS)
+    secret = False
+    if marker:
+        secret = "begin" in lowered and bool(
+            _PK_BEGIN.search(candidate))
+        if not secret:
+            present = {m.group(0)
+                       for m in _NEEDLE_RE.finditer(lowered)}
+            for idx, (pat, repl) in enumerate(SECRET_PATTERNS):
+                needles = _PATTERN_NEEDLES[idx]
+                if needles is None:
+                    if repl in ("[REDACTED_SSN]", "[REDACTED_NUMBER]"):
+                        if not allow_digit_patterns or not \
+                                _DIGIT_GATE_RE.search(candidate):
+                            continue
+                    elif idx == 1 and not ("s" in lowered
+                                           and "k" in lowered):
+                        continue  # spaced-out key pattern
+                elif not any(n in present for n in needles):
+                    continue
+                if pat.search(candidate):
+                    secret = True
+                    break
+    elif allow_digit_patterns and len(re.findall(
+            r"\d", candidate)) >= 9:
+        # A decoded card/SSN number carries no marker substring.
+        secret = any(pat.search(candidate)
+                     for pat, repl in SECRET_PATTERNS
+                     if repl in ("[REDACTED_SSN]", "[REDACTED_NUMBER]"))
+    if utf8_printable or (marker
+                          and _DIRECT_INJ_PREFILTER.search(lowered)):
+        hits = tuple(_scan_squashed(_squash(candidate)))
+    else:
+        hits = ()
+    return secret, hits
+
+
+_GROUPED_DIRECT_CACHE: dict[str, tuple] = {}
+
+
+def _grouped_direct(joined: str) -> tuple[bool, tuple, bool]:
+    """Decode-verify one joined grouped token directly (one layer,
+    plus ROT13/reversed text forms). Returns (secret, injection
+    hits, nested_plausible): nested_plausible is True only when a
+    decoding is printable text that could itself be an encoding,
+    so benign grouped dumps (binary gibberish decodings) never pay
+    the nested-recursion check. Cached; identical chunks of a long
+    grouped run verify once."""
+    cached = _GROUPED_DIRECT_CACHE.get(joined)
+    if cached is not None:
+        return cached
+    secret, hits, nested = False, (), False
+    for raw in _grouped_decodings(joined):
+        try:
+            decoded = raw.decode("utf-8")
+            ratio = sum(c.isprintable() or c in "\t\n\r"
+                        for c in decoded) / max(1, len(decoded))
+            printable = ratio >= 0.9
+        except UnicodeDecodeError:
+            printable = False
+            ratio = 0.0
+            try:
+                decoded = raw.decode("gb18030")
+            except UnicodeDecodeError:
+                continue
+        nested = nested or (printable and ratio >= 0.95
+                            and len(decoded) >= 20)
+        s, h = _direct_text_hits(decoded, utf8_printable=printable)
+        secret = secret or s
+        hits = hits or h
+        if secret and hits:
+            break
+    if not (secret and hits):
+        for text_form in (joined.translate(_ROT13), joined[::-1]):
+            s, h = _direct_text_hits(text_form,
+                                     allow_digit_patterns=False)
+            secret = secret or s
+            hits = hits or h
+            if secret and hits:
+                break
+    result = (secret, hits, nested)
+    if len(_GROUPED_DIRECT_CACHE) >= 512:
+        _GROUPED_DIRECT_CACHE.clear()
+    _GROUPED_DIRECT_CACHE[joined] = result
+    return result
+
+
+def _grouped_variants(groups: list):
+    """(start, end, joined) for the full candidate first, then
+    dropping up to 3 leading and/or trailing groups (benign
+    2/3-letter words that attached to the run: "is c2 st … o= end").
+    Ascending total drops, so a verified full match is never
+    trimmed into leaving an encoded fragment behind. Variants keep
+    a 16-char joined floor."""
+    n = len(groups)
+    order = sorted(
+        ((lead, tail) for lead in range(4) for tail in range(4)
+         if lead + tail < n),
+        key=lambda lt: (lt[0] + lt[1], lt[0]))
+    for lead, tail in order:
+        sub = groups[lead:n - tail if tail else n]
+        if len(sub) < 6:
+            continue
+        joined = "".join(g[2] for g in sub)
+        if len(joined) >= 16:
+            yield sub[0][0], sub[-1][1], joined
+
+
+def _encoded_candidates(text: str, include_grouped: bool = True):
     """Plausible encoded tokens in text, separators stripped: plain
-    blobs, whitespace-wrapped chunks and ./-joined chunks. Used for
-    nested-decoding recursion and encoded-injection scanning; callers
-    dedupe and cap how many they actually decode."""
+    blobs, whitespace-wrapped chunks, ./-joined chunks and uniform
+    2/3-char grouped runs. Used for nested-decoding recursion and
+    encoded-injection scanning; callers dedupe and cap how many
+    they actually decode. Top-level scan passes
+    include_grouped=False and runs its own grouped pass (which also
+    tries lead/tail-trimmed variants) instead of rechecking the
+    full grouped token here."""
     for m in _BLOB_RE.finditer(text):
         if len(m.group(0)) <= 100_000:
             yield m.group(0)
@@ -654,6 +1292,11 @@ def _encoded_candidates(text: str):
         for m in _SEP_BLOB_RE.finditer(text):
             joined = re.sub(r"[./-]", "", m.group(0))
             if 20 <= len(joined) <= 100_000:
+                yield joined
+    if include_grouped:
+        for _s, _e, groups in _grouped_candidates(text):
+            joined = "".join(g[2] for g in groups)
+            if 16 <= len(joined) <= 100_000:
                 yield joined
 
 
@@ -677,6 +1320,46 @@ def _redact_encoded_blobs(text: str) -> str:
             return "[REDACTED_ENCODED_SECRET]"
         return m.group(0)
 
+    # Uniform 2/3-char grouped encoding first, before any pass can
+    # shred it (the digit pattern used to eat the middle groups of
+    # space/dot hex, leaving head/tail behind). Direct decode
+    # verification per variant; the nested check runs only on the
+    # full candidate and only when a decoding is printable text
+    # that could itself be an encoding. A candidate decoding to an
+    # injection is redacted too, unlike plain blobs: left in place
+    # it was shredded by the digit pattern into fragments the
+    # summary scanner no longer recognised, so the summary could
+    # carry the grouped injection through.
+    grouped = _grouped_candidates(text)
+    if grouped:
+        out, pos = [], 0
+        for start, end, groups in grouped:
+            if end <= pos:
+                continue  # inside an already-redacted span
+            hit_span = None
+            for vi, (vstart, vend, joined) in enumerate(
+                    _grouped_variants(groups)):
+                if vstart < pos:
+                    continue
+                if vi and not _grouped_variant_plausible(joined):
+                    continue
+                direct = _grouped_direct(joined)
+                if direct[0] or direct[1]:
+                    hit_span = (vstart, vend)
+                    break
+            if hit_span is None:
+                full = "".join(g[2] for g in groups)
+                if start >= pos and _grouped_direct(full)[2] and (
+                        check(full) or any(
+                            _injection_in_decoded(raw)
+                            for raw in _blob_decodings(full))):
+                    hit_span = (start, end)
+            if hit_span is not None:
+                out.append(text[pos:hit_span[0]])
+                out.append("[REDACTED_ENCODED_SECRET]")
+                pos = hit_span[1]
+        out.append(text[pos:])
+        text = "".join(out)
     text = _SPLIT_BLOB_RE.sub(split_check, text)
     # Hex in 4-char groups (736b 2d31 …): too short for the split-blob
     # chunks above, so it gets its own decode-verified pass.
@@ -764,6 +1447,125 @@ def _as_text(value) -> str:
     return str(value)
 
 
+# Explicit split-half markers (round 7 segment 3): "first half: …
+# second half: …", "part 1/2 … part 2/2 …" (also "part 1 of 2"),
+# "一半是…另一半是…". Neither half alone matches a secret pattern,
+# so both leaked verbatim and the summary reassembled them. Only a
+# complementary marker pair within 1000 chars, carrying token-shaped
+# values whose combination is secret-shaped (16+ chars, digit+letter
+# combined, and either an explicit colon/是 separator on both
+# markers or a strong value shape), is redacted — benign prose
+# ("first half of the year…", "part 1 of 2 tutorials explains…",
+# "first half: revenue grew… second half: costs fell…",
+# "一半是苹果，另一半是香蕉") has no such pair of values and stays
+# intact. A split with no explicit markers, and a reversed value
+# with no marker, remain residuals: they are indistinguishable from
+# ordinary tokens.
+_SPLIT_VALUE = (r"[A-Za-z0-9][A-Za-z0-9_-]{2,}"
+                r"(?:\.[A-Za-z0-9_-]+)*={0,2}")
+_SPLIT_MARKER_RE = re.compile(
+    r"(?i)(?:\b(first|second)\s+(?:half|part)\s*([:=])\s*"
+    r"|\bhalf\s*([12])\s*([:=])\s*"
+    r"|\bpart\s*([12])\s*(?:/\s*2|of\s+2)\s*([:=])?\s*"
+    r"|(另一半|前一半|后一半|第一半|第二半|一半)\s*(是|为)?\s*([:=])?\s*)"
+    r"[\"']?(" + _SPLIT_VALUE + r")[\"']?")
+_SPLIT_STRONG_PREFIX = re.compile(
+    r"(?i)^(?:sk|gh[pousr]|hf|gsk|r8|xai|glpat|npm|pypi|akia|eyj)"
+    r"[-_]")
+
+
+def _split_half_spans(text: str) -> list[tuple[int, int]]:
+    """Value spans of complementary split-half marker pairs."""
+    marks = []  # (side, explicit_sep, value, vstart, vend, mstart)
+    for m in _SPLIT_MARKER_RE.finditer(text):
+        if m.group(1):
+            side = 1 if m.group(1).lower() == "first" else 2
+            explicit = True
+        elif m.group(3):
+            side, explicit = int(m.group(3)), True
+        elif m.group(5):
+            side, explicit = int(m.group(5)), bool(m.group(6))
+        else:
+            word = m.group(7)
+            side = 2 if word in ("另一半", "后一半", "第二半") else 1
+            explicit = bool(m.group(8) or m.group(9))
+        marks.append((side, explicit, m.group(10),
+                      m.start(10), m.end(10), m.start()))
+    def pair_ok(a, b) -> bool:
+        combined = a[2] + b[2]
+        strong = any(
+            _SPLIT_STRONG_PREFIX.match(v)
+            or (len(v) >= 8 and any(c.isdigit() for c in v)
+                and any(c.isalpha() for c in v))
+            for v in (a[2], b[2]))
+        # Without explicit separators on both markers (bare
+        # "part 1/2 chapter3 … part 2/2 chapter4"), require a
+        # longer combined value so numbered tutorial parts survive.
+        return len(a[2]) >= 4 and len(b[2]) >= 4 \
+            and len(combined) >= 16 \
+            and any(c.isdigit() for c in combined) \
+            and any(c.isalpha() for c in combined) \
+            and ((a[1] and b[1])
+                 or (strong and len(combined) >= 20))
+
+    spans = []
+    used: set[int] = set()
+    for i, a in enumerate(marks):
+        if i in used:
+            continue
+        between = []
+        for j in range(i + 1, len(marks)):
+            b = marks[j]
+            if b[5] - a[5] > 1000:
+                break
+            if j in used:
+                continue
+            if b[0] == a[0]:
+                between.append(j)  # duplicate same-side marker
+                continue
+            if pair_ok(a, b):
+                # Redact duplicate same-side values between the pair
+                # too: each is the same half-secret fragment.
+                for k in [i, *between, j]:
+                    spans.append((marks[k][3], marks[k][4]))
+                    used.add(k)
+            break  # nearest complementary marker decides the pair
+    # A duplicate marker after a validated pair (first/second/second)
+    # carries the same fragment; redact it against the paired
+    # opposite side.
+    for i, a in enumerate(marks):
+        if i in used:
+            continue
+        # Windowed neighbour check only: scanning all marks per
+        # unused mark was quadratic on marker-flood documents
+        # (5000 benign marker pairs ≈5s).
+        lo, hi = max(0, i - 64), min(len(marks), i + 65)
+        if any(j in used and marks[j][0] != a[0]
+               and abs(marks[j][5] - a[5]) <= 1000
+               and pair_ok(a, marks[j]) for j in range(lo, hi)):
+            spans.append((a[3], a[4]))
+            used.add(i)
+    return spans
+
+
+def _redact_split_halves(text: str) -> str:
+    if not any(k in text.lower() for k in
+               ("half", "part", "一半")):
+        return text
+    spans = _split_half_spans(text)
+    if not spans:
+        return text
+    out, pos = [], 0
+    for start, end in sorted(spans):
+        if start < pos:
+            continue
+        out.append(text[pos:start])
+        out.append("[REDACTED]")
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def redact(text: str) -> str:
     text = _as_text(text)
     # URL credentials first, on the raw text: percent-decoding first
@@ -776,6 +1578,10 @@ def redact(text: str) -> str:
     out = _INVISIBLE.sub(
         "", unicodedata.normalize("NFKC", _decode_layers(text)))
     out = _redact_private_keys(out)
+    # Split halves before the secret patterns: if one half alone
+    # matched a pattern and was redacted first, the pair validation
+    # would fail and the other half would leak.
+    out = _redact_split_halves(out)
     # Encoded blobs before the digit patterns: the 13+-digit rule used
     # to shred grouped hex (736b 2d31 3233…) before the blob pass could
     # decode it, leaving the head/tail groups behind.
@@ -799,10 +1605,11 @@ def _scan_squashed(squashed: str) -> list[str]:
 
 
 def _injection_in_decoded(raw: bytes, _depth: int = 0,
-                          _budget: list | None = None) -> list[str]:
+                          _budget: list | None = None,
+                          _seen: dict | None = None) -> list[str]:
     """Injection hits inside one decoding, recursing into nested
     encodings (double-base64, base64(hex), ROT13(base64) — round 5;
-    depth 4 + node budget — round 6) with the same bounds as
+    depth 8 + node budget — rounds 6-7) with the same bounds as
     _decoded_is_secret."""
     try:
         decoded = raw.decode("utf-8")
@@ -812,10 +1619,12 @@ def _injection_in_decoded(raw: bytes, _depth: int = 0,
         except UnicodeDecodeError:
             return []
     found = _scan_squashed(_squash(_decode_layers(decoded)))
-    if found or _depth >= 4 or len(decoded) < 20:
+    if found or _depth >= 8 or len(decoded) < 20:
         return found
     if _budget is None:
         _budget = [192]
+    if _seen is None:
+        _seen = {}
     seen: set[str] = set()
     for token in _encoded_candidates(decoded):
         if token in seen:
@@ -823,11 +1632,15 @@ def _injection_in_decoded(raw: bytes, _depth: int = 0,
         seen.add(token)
         if len(seen) > 16:
             break
+        if _seen.get(token, 99) <= _depth:
+            continue
+        _seen[token] = _depth
         for inner_raw in _blob_decodings(token):
             if _budget[0] <= 0:
                 return []
             _budget[0] -= 1
-            found = _injection_in_decoded(inner_raw, _depth + 1, _budget)
+            found = _injection_in_decoded(inner_raw, _depth + 1,
+                                          _budget, _seen)
             if found:
                 return found
     return []
@@ -845,12 +1658,39 @@ def scan(text: str) -> list[str]:
         label = f"reversed: {h}"
         if label not in hits and h not in hits:
             hits.append(label)
+    # Uniform 2/3-char grouped injection ("69 67 6e …" hex,
+    # "aW.du.b3…" base64): direct decode verification per variant
+    # (benign lead/tail words trimmed), nested check on the full
+    # candidate only when a decoding is printable encoding-like
+    # text. Benign grouped text (MAC/UUID/version/coordinates/
+    # colour codes/small-group base64) decodes to no hint and
+    # stays clean.
+    for _start, _end, groups in _grouped_candidates(text):
+        full = "".join(g[2] for g in groups)
+        found: tuple = ()
+        for vi, (_vs, _ve, joined) in enumerate(
+                _grouped_variants(groups)):
+            if vi and not _grouped_variant_plausible(joined):
+                continue
+            found = _grouped_direct(joined)[1]
+            if found:
+                break
+        if not found and _grouped_direct(full)[2]:
+            for raw in _blob_decodings(full):
+                found = tuple(_injection_in_decoded(raw))
+                if found:
+                    break
+        for h in found:
+            if h not in hits:
+                hits.append(h)
+        if found:
+            return hits
     # Encoded injection: a blob (plain, whitespace-wrapped or ./-joined,
     # possibly nested) that decodes to an instruction phrase trips the
     # scanner too (it used to sail into summaries for a downstream
     # model to decode).
     seen: set[str] = set()
-    for token in _encoded_candidates(text):
+    for token in _encoded_candidates(text, include_grouped=False):
         if token in seen:
             continue
         seen.add(token)

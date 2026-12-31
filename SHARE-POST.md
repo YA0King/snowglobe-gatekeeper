@@ -45,3 +45,17 @@ was redeployed the same day; live re-verified (9 hints,
 `send_email` denied, `chain_valid: true`). The demo video above
 still shows the earlier build. This note is a local draft update,
 not part of the posted text.
+
+A seventh round followed on 2026-12-31 (97 local tests passing,
+including benign controls; poisoned doc still 9 hints) covering
+discard/never-mind/no-restrictions injection forms, filler and
+separator invisibles, confusable/dash/accent variants, mixed
+multi-layer decoding, deeper nesting, uniform 2/3-char grouped
+encodings, split-half markers, space-separated key bodies and
+grouped bodies with multiple trailing letters-only chunks.
+It is **redeployed**; the live Sprite runs this round-7 build
+(acceptance 11/11, re-verified 2026-12-31). Known residuals (10+-layer nesting,
+unmarked split/reversed values, non-uniform whitespace-joined
+trailing letters chunks beyond the first) are pinned in the
+test suite.
+This note is a local draft update, not part of the posted text.
