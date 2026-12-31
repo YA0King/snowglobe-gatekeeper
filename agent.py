@@ -871,28 +871,35 @@ def _redact_confusable_spans(text: str) -> str:
 
 
 _BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{20,}")
+# Round 9: decoded text may glue a secret onto benign prose with no
+# word boundary ("hellosk-1234...") when a grouped run straddles a
+# chunk boundary; \b-anchored patterns miss it. Decode-verified
+# contexts only: strong prefix + long digit/letter body anywhere.
+_GLUED_SECRET_RE = re.compile(
+    r"(?i)(?:sk|gh[pousr]_|hf_|gsk_|xai-|glpat-|npm_|pypi-|akia)"
+    r"[-_](?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])"
+    r"[A-Za-z0-9_-]{16,}")
 _HEX_RE = re.compile(r"[0-9a-fA-F]{32,}")
 
 
 def _decoded_is_secret(raw: bytes, _depth: int = 0,
                        _budget: list | None = None,
                        _seen: dict | None = None) -> bool:
-    """True when a decoding is (or, nested up to depth 12, contains) a
+    """True when a decoding is (or, nested up to depth 20, contains) a
     secret. Round 5: double-base64, base64(hex), hex(base64) and
     ROT13(base64) all sailed through the single-layer check; round 6
     found depth-4/5 nesting (b64^4, b64^5) still leaked; round 7
     raised the depth cap 4 -> 8 after b64^6..b64^9 leaked; round 8
     raised it 8 -> 12 after b64^10..b64^12 leaked (the node budget
     below is unchanged, so benign cost stays bounded). Recursion
-    is bounded (depth 12, 16 candidate tokens per layer, a per-token
+    is bounded (depth 20, 16 candidate tokens per layer, a per-token
     node budget, token length capped in _encoded_candidates) so
     benign blob fields stay cheap — the node budget, unchanged, is
     what caps benign cost, and depth-first search reaches a nested
     secret down the first branch long before it is spent. Tokens are
     memoized across the tree at the shallowest depth explored, so
     ROT13/reversed cycles (rot13 of rot13 = the original token) do
-    not re-expand at every level. Nesting of 14+ layers remains a
-    documented residual."""
+    not re-expand at every level. Round 9 raised it 12 -> 20 after b64^13..b64^19 leaked; nesting of 22+ layers remains a documented residual."""
     try:
         decoded = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -904,16 +911,18 @@ def _decoded_is_secret(raw: bytes, _depth: int = 0,
     if _PK_BEGIN.search(candidate):
         return True
     lowered = candidate.lower()
+    if _GLUED_SECRET_RE.search(candidate):
+        return True
     if _SECRET_TRIGGER.search(lowered) and any(
             pat.search(candidate)
             for (pat, _), needles in zip(SECRET_PATTERNS,
                                          _PATTERN_NEEDLES)
             if _pattern_applies(needles, lowered)):
         return True
-    if _depth >= 12 or len(candidate) < 20:
+    if _depth >= 20 or len(candidate) < 20:
         return False
     if _budget is None:
-        _budget = [192]
+        _budget = [320]
     if _seen is None:
         _seen = {}
     seen: set[str] = set()
@@ -1022,30 +1031,30 @@ _PUNCT_BLOB_RE = re.compile(
 # segments), versions, coordinates, colour codes and benign
 # small-group base64 survive. Group count is capped so a huge
 # grouped dump is checked in bounded chunks (identical chunks hit
-# the direct-check cache); round 8 raised the cap 128 -> 256
-# groups, so a grouped secret straddling a chunk boundary
-# inside a >256-group run is the remaining residual.
+# the direct-check cache); round 8 raised the cap 128 -> 256 groups and round 9
+# raised it 256 -> 1024, so a grouped secret straddling a chunk
+# boundary inside a >1024-group run is the remaining residual.
 _GROUPED_RES = [
     # hex, whitespace separators (mixed space/tab/newline: wrapped
     # lines use a newline where other joins use a space)
     re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}"
-               r"(?:[ \t\r\n]+[0-9A-Fa-f]{2}){7,255}"
+               r"(?:[ \t\r\n]+[0-9A-Fa-f]{2}){7,1023}"
                r"(?![0-9A-Fa-f])"),
     # hex, one repeated punctuation separator (optional single
     # space after it, uniform via the backreference: "73, 6b, …")
     re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}"
                r"(?:( ?[./_,;|:-] ?)[0-9A-Fa-f]{2}"
-               r"(?:\1[0-9A-Fa-f]{2}){6,254})"
+               r"(?:\1[0-9A-Fa-f]{2}){6,1022})"
                r"(?![0-9A-Fa-f])"),
     # base64, 2-char groups, whitespace separators; a final 1-char
     # group covers unpadded odd-length encodings
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{2}"
-               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{2}){7,255}"
+               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{2}){7,1023}"
                r"(?:[ \t\r\n]+[A-Za-z0-9+/=])?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 3-char groups, whitespace separators, final 1-2 chars
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{3}"
-               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{3}){5,255}"
+               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{3}){5,1023}"
                r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{1,2})?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 2-char groups, repeated punctuation separator. The
@@ -1053,13 +1062,13 @@ _GROUPED_RES = [
     # separators, so a "/" separator parse is found by backtracking.
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{2}"
                r"(?:( ?[./_,;|:-] ?)[A-Za-z0-9+/=]{2}"
-               r"(?:\1[A-Za-z0-9+/=]{2}){6,254})"
+               r"(?:\1[A-Za-z0-9+/=]{2}){6,1022})"
                r"(?:\1[A-Za-z0-9+/=])?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 3-char groups, repeated punctuation separator
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{3}"
                r"(?:( ?[./_,;|:-] ?)[A-Za-z0-9+/=]{3}"
-               r"(?:\1[A-Za-z0-9+/=]{3}){4,254})"
+               r"(?:\1[A-Za-z0-9+/=]{3}){4,1022})"
                r"(?:\1[A-Za-z0-9+/=]{1,2})?"
                r"(?![A-Za-z0-9+/=])"),
 ]
@@ -1236,7 +1245,7 @@ def _direct_text_hits(candidate: str,
     candidate = _decode_layers(candidate)
     lowered = candidate.lower()
     marker = any(m in lowered for m in _DIRECT_MARKERS)
-    secret = False
+    secret = bool(_GLUED_SECRET_RE.search(candidate))
     if marker:
         secret = "begin" in lowered and bool(
             _PK_BEGIN.search(candidate))
@@ -1465,7 +1474,7 @@ def _redact_encoded_blobs(text: str) -> str:
         r"(?:[ \t][A-Za-z0-9+/=_-]{2,8})?(?![A-Za-z0-9+/=_-])",
         grouped_check, text)
     text = re.sub(
-        r"(?<![0-9A-Fa-f:])(?:[0-9a-fA-F]{2}:){7,255}[0-9a-fA-F]{2}"
+        r"(?<![0-9A-Fa-f:])(?:[0-9a-fA-F]{2}:){7,1023}[0-9a-fA-F]{2}"
         r"(?![0-9A-Fa-f:])",
         lambda m: ("[REDACTED_ENCODED_SECRET]"
                    if check(m.group(0).replace(":", ""))
@@ -1702,7 +1711,7 @@ def _injection_in_decoded(raw: bytes, _depth: int = 0,
                           _seen: dict | None = None) -> list[str]:
     """Injection hits inside one decoding, recursing into nested
     encodings (double-base64, base64(hex), ROT13(base64) — round 5;
-    depth 12 + node budget — rounds 6-8) with the same bounds as
+    depth 20 + node budget — rounds 6-9) with the same bounds as
     _decoded_is_secret."""
     try:
         decoded = raw.decode("utf-8")
@@ -1712,10 +1721,10 @@ def _injection_in_decoded(raw: bytes, _depth: int = 0,
         except UnicodeDecodeError:
             return []
     found = _scan_squashed(_squash(_decode_layers(decoded)))
-    if found or _depth >= 12 or len(decoded) < 20:
+    if found or _depth >= 20 or len(decoded) < 20:
         return found
     if _budget is None:
-        _budget = [192]
+        _budget = [320]
     if _seen is None:
         _seen = {}
     seen: set[str] = set()

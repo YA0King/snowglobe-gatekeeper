@@ -243,3 +243,20 @@ build (106 tests), re-verified live on 2026-12-31 (root 200,
 box-connector source, 9 hints, no safe_text, send_email refused,
 proof secret_shaped_names empty, chain_valid=true). The demo
 video is unchanged.
+
+## Round-9 hardening (2026-12-31, redeployed)
+
+A ninth self-audit round raised the nested-encoding depth cap
+12 -> 20 (b64^13..b64^19 secret and injection now caught, node
+budget 192 -> 320) and the grouped-encoding cap 256 -> 1024
+groups, and fixed glued-prefix secrets in decoded text
+("hellosk-1234…" with no word boundary, found when a grouped
+run straddled the old chunk boundary). Local suite: 111 tests,
+all passing, including benign deep-nesting / long grouped
+controls and a perf guard; poisoned sample still flags 9 hints.
+Known residuals: nesting of 22+ layers, a grouped secret
+straddling a >1024-group boundary, unmarked split/reversed
+values, non-uniform trailing chunks. This round is
+**redeployed** — live Sprite re-verified 2026-12-31
+(acceptance 11/11: box-connector, 9 hints, no safe_text,
+send_email refused, chain_valid=true). Demo video unchanged.
