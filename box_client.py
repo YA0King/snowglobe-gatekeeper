@@ -422,10 +422,23 @@ class BoxGatewayClient:
         # crash name resolution; only dict entries are real entries.
         return [e for e in entries[:1000] if isinstance(e, dict)]
 
+    @staticmethod
+    def _loads(raw: bytes):
+        """Gateway JSON, fail-closed. Round 13: a deeply nested
+        payload raised RecursionError and a 100k-digit integer
+        raised ValueError out of list_folder/search — callers
+        catch generic Exception, but a hostile gateway should
+        surface as one clean connector error, not a crash type
+        that depends on the payload shape."""
+        try:
+            return json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("gateway returned invalid JSON") from exc
+
     def list_folder(self, folder_id: str = "0", limit: int = 50) -> list[dict]:
         if not str(folder_id).isdigit() or not str(folder_id).isascii():
             raise PermissionError(f"folder_id {folder_id!r} is not a Box id")
-        data = json.loads(self._get(
+        data = self._loads(self._get(
             f"/2.0/folders/{folder_id}/items",
             {"fields": "type,id,name,size,modified_at",
              "limit": self._clamp_limit(limit)}))
@@ -456,7 +469,7 @@ class BoxGatewayClient:
         if not terms:
             return []
         limit = min(self._clamp_limit(limit), 20)
-        data = json.loads(self._get(
+        data = self._loads(self._get(
             "/2.0/search",
             {"query": q, "type": "file",
              "fields": "type,id,name,size,modified_at",
@@ -515,6 +528,23 @@ class MockBoxClient:
                  "size": len(text)} for fid, text in
                 list(self._files.items())[:limit]]
 
+    # Anything that could make redact() *create* a query substring
+    # that is not already in the raw text: percent/HTML/escape/
+    # quoted-printable/UTF-7 decoding, NFKC/fullwidth/confusable
+    # folding and invisible removal (all non-ASCII or control).
+    # Non-ASCII ranges are scoped to characters redact() can
+    # fold/remove into different text (accents, confusables,
+    # fullwidth, invisibles, combining marks); ordinary CJK /
+    # kana / Hangul prose does not make every file a candidate.
+    _DECODE_TRIGGER = re.compile(
+        r"%[0-9a-fA-F]{2}|&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z]+);"
+        r"|\\.|=[0-9A-Fa-f]{2}|\+[A-Za-z0-9+/]{8,}"
+        r"|[\x00-\x08\x0b-\x1f\x7f-\u052f\u115f\u1160\u17b4\u180e"
+        r"\u200b-\u202e\u2060-\u206f\u20d0-\u20f0\u2800\u3164"
+        r"\ua730-\ua7ff\uf900-\ufaff\uff00-\uffef\ufff0-\ufffc"
+        r"\U0001f150-\U0001f189\U0001f1e6-\U0001f1ff"
+        r"\U000e0000-\U000e01ef]")
+
     def search(self, query: str, limit: int = 20) -> list[dict]:
         # Match against redacted text only (round 5): matching raw
         # content made search an oracle — querying substrings of a
@@ -529,20 +559,50 @@ class MockBoxClient:
         if not q or "[redacted" in q:
             return []
         limit = self._clamp(limit, 20)
-        # Round 12: match the redacted file name too (a name-only
-        # hit used to be invisible), stop as soon as the limit is
-        # met, and cap the scan — redacting every file to answer
-        # one query was 0.82s at 2000 files and unbounded beyond.
-        # Files past the scan cap are a documented residual.
+        if limit == 0:
+            return []
+        # Round 13: raw-substring prefilter instead of the round-12
+        # 2000-file scan cap (a match past 2000 files was missed).
+        # Redaction only deletes spans (markers strip to a space)
+        # or decodes; so when a field carries no decode trigger,
+        # a query match in its redacted form implies every
+        # space-separated chunk of the query already occurs in
+        # the raw field. Only candidates pay redact(); the scan
+        # itself is C substring search. Bounds that remain: at
+        # most 100k files / 20M chars prefiltered and 2000
+        # candidates redact-verified per query (a query matching
+        # raw text in >2000 files whose redacted form never
+        # matches — e.g. probing a planted secret across many
+        # files — can still miss a later genuine hit).
+        chunks = [c for c in q.split(" ") if c] or [q]
+
+        def candidate(field: str) -> bool:
+            lowered = field.casefold()
+            return all(c in lowered for c in chunks) or \
+                bool(self._DECODE_TRIGGER.search(field))
+
         hits = []
-        for entry in self.list_folder(limit=2000):
-            if len(hits) >= limit:
+        scanned_files = scanned_chars = verified = 0
+        for fid, text in self._files.items():
+            if len(hits) >= limit or scanned_files >= 100_000 \
+                    or scanned_chars >= 20_000_000 \
+                    or verified >= 2000:
                 break
-            name = _strip_markers(
-                redact(entry["name"])).casefold()
-            if q in name or q in _strip_markers(
-                    redact(self._files[entry["id"]])).casefold():
-                hits.append(entry)
+            scanned_files += 1
+            if not isinstance(text, str):
+                try:
+                    text = str(text)
+                except Exception:
+                    continue
+            scanned_chars += len(text)
+            name = fid if "." in fid else f"{fid}.txt"
+            if not (candidate(name) or candidate(text)):
+                continue
+            verified += 1
+            if q in _strip_markers(redact(name)).casefold() or \
+                    q in _strip_markers(redact(text)).casefold():
+                hits.append({"type": "file", "id": fid,
+                             "name": name, "size": len(text)})
         return hits
 
     def read_file_text(self, file_id: str, max_bytes: int = 200_000) -> str:

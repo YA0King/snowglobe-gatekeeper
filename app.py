@@ -389,18 +389,14 @@ class _AuthThrottle:
         with self._lock:
             # Bound memory: a flood from many source IPs must not grow
             # the table forever (entries were only pruned per-IP).
+            # Round 13: eviction is O(1) from the oldest-inserted
+            # end. The old full-table prune + stalest scan ran on
+            # every new IP once the table was full, so the flood
+            # it bounded also made each fail() O(table) — the
+            # 10k-IP bounds test took ~15s.
             if ip not in self._fails and \
                     len(self._fails) >= self._MAX_IPS:
-                self._fails = {
-                    k: [t for t in v if now - t < self.window]
-                    for k, v in self._fails.items()}
-                self._fails = {k: v for k, v in self._fails.items() if v}
-            if ip not in self._fails and \
-                    len(self._fails) >= self._MAX_IPS:
-                # Still full of live entries: evict the stalest.
-                stalest = min(self._fails,
-                              key=lambda k: max(self._fails[k]))
-                del self._fails[stalest]
+                del self._fails[next(iter(self._fails))]
             hits = [t for t in self._fails.get(ip, [])
                     if now - t < self.window]
             # Per-IP list cap: past the limit, more timestamps
@@ -444,6 +440,13 @@ def serve(port: int = 8080, bind: str | None = None) -> None:
         print("[serve] WARNING: tokenless open demo mode "
               f"(source={source}, bind={bind})", file=sys.stderr)
     throttle = _AuthThrottle()
+    # Round 13: per-IP rate limit on /api/* (240/min). The auth
+    # throttle only counted failed logins; in the open demo an
+    # unauthenticated flood could hammer summarize (Box reads +
+    # an fsync'd audit append per request) and /api/audit
+    # (full-chain verify) without bound. 240/min is far above
+    # demo/acceptance traffic.
+    rate = _AuthThrottle(limit=240, window=60.0)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "SnowglobeGatekeeper"
@@ -523,6 +526,9 @@ def serve(port: int = 8080, bind: str | None = None) -> None:
                 throttle.fail(ip)
                 return self._json({"error": "unauthorized"}, 401)
             throttle.succeed(ip)
+            if rate.blocked(ip):
+                return self._json({"error": "too many requests"}, 429)
+            rate.fail(ip)  # counts this request toward the window
             # Fixed-action endpoints ignore any ?action= override; only
             # /api/act takes the action from the caller (still gated).
             fixed = {"/api/list": "list", "/api/search": "search",

@@ -991,20 +991,26 @@ def _decode_layers(text: str) -> str:
     return out
 
 
+_ACCENT_RANGE_RE = re.compile(r"[\u0080-\u1eff]+")
+
+
 def _fold_accents(text: str) -> str:
     """Strip Latin/Greek combining marks (í -> i) so an accented
     'i\\u0301gnore' cannot slip the scanner. Scoped below U+1F00 so CJK
-    and Hangul syllables are never decomposed."""
-    if text.isascii():
+    and Hangul syllables are never decomposed. Round 13: only runs
+    in the accent range pay the per-char loop — gb18030 gibberish
+    decodings (all CJK) previously paid it for every character."""
+    if text.isascii() or not _ACCENT_RANGE_RE.search(text):
         return text
-    out = []
-    for ch in text:
-        if ord(ch) < 0x1F00:
+    out, pos = [], 0
+    for m in _ACCENT_RANGE_RE.finditer(text):
+        out.append(text[pos:m.start()])
+        for ch in m.group(0):
             out.append("".join(
                 c for c in unicodedata.normalize("NFKD", ch)
                 if unicodedata.category(c) != "Mn"))
-        else:
-            out.append(ch)
+        pos = m.end()
+    out.append(text[pos:])
     return "".join(out)
 
 
@@ -1077,17 +1083,22 @@ _INJECTION_TRIGGER = re.compile("|".join(map(re.escape, sorted(
 # (?<!-) + possessive quantifiers: without them a long dash run
 # (e.g. 25k dashes after multi-layer decoding, round 7) made the
 # search quadratic — every start position rescanned the run.
-_PK_BEGIN = re.compile(r"(?<!-)-{3,}+\s*+BEGIN\s++[A-Z0-9 ]*?PRIVATE KEY"
+# Round 13: the key-type span is bounded to 32 chars (real types:
+# RSA/EC/OPENSSH/PGP/ENCRYPTED). Unbounded, "BEGIN PRIVATE KEY "
+# repeated 10000 times made redact take ~39s: at every BEGIN the
+# lazy span rescanned the rest of the document hunting a body.
+_PK_BEGIN = re.compile(r"(?<!-)-{3,}+\s*+BEGIN\s++[A-Z0-9 ]{0,32}?PRIVATE KEY"
                        r"(?:\s+BLOCK)?\s*-{3,}", re.I)
 # Round 6: dashless header ("BEGIN PRIVATE KEY\n<base64>…") leaked
 # the body. The bare form requires base64-looking body text right
 # after the header, so prose discussing the format stays intact.
 _PK_BEGIN_BARE = re.compile(
-    r"\bBEGIN\s+[A-Z0-9 ]*?PRIVATE KEY(?:\s+BLOCK)?"
+    r"\bBEGIN\s+[A-Z0-9 ]{0,32}?PRIVATE KEY(?:\s+BLOCK)?"
     r"(?:\s*\n\s*|\s+(?=[A-Za-z0-9+/=]{40,}))"
     r"(?=[A-Za-z0-9+/=]{20,})", re.I)
-_PK_END = re.compile(r"(?:(?<!-)-{0,}+\s*+|(?<=-))END\s++[A-Z0-9 ]*?"
-                     r"PRIVATE KEY(?:\s+BLOCK)?\s*-{0,}", re.I)
+_PK_END = re.compile(r"(?:(?<!-)-{0,}+\s*+|(?<=-))END\s++"
+                     r"[A-Z0-9 ]{0,32}?PRIVATE KEY(?:\s+BLOCK)?\s*-{0,}",
+                     re.I)
 
 
 def _redact_private_keys(text: str) -> str:
@@ -1176,6 +1187,12 @@ def _redact_confusable_spans(text: str) -> str:
 
 
 _BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{20,}")
+# Round 13: encoded-candidate length cap 200k -> 600k. At 200k a
+# b64^31 secret (217k) and b64^29 injection (253k) leaked whole
+# on direct redact()/scan() calls past the document read cap;
+# the node+character budgets in the nested checks still bound
+# benign cost (a 600k benign blob redacts in ~1s locally).
+_MAX_CANDIDATE = 600_000
 # Round 9: decoded text may glue a secret onto benign prose with no
 # word boundary ("hellosk-1234...") when a grouped run straddles a
 # chunk boundary; \b-anchored patterns miss it. Decode-verified
@@ -1235,6 +1252,8 @@ def _decoded_is_secret(raw: bytes, _depth: int = 0,
                if needles is None
                or any(n in present for n in needles)):
             return True
+    if _shifted_secret_present(candidate):
+        return True
     if _depth >= 40 or len(candidate) < 20:
         return False
     if _seen is None:
@@ -1258,28 +1277,47 @@ def _decoded_is_secret(raw: bytes, _depth: int = 0,
     return False
 
 
+# Round 13: translate tables instead of per-char Python loops.
+# _atbash/_caesar run on every scan (shifted-phrase check) and on
+# grouped joined tokens up to ~140k chars; the loops dominated
+# summarize() of a 4000-sentence document (~6s locally).
+def _shift_table(shift: int) -> dict:
+    shift %= 26
+    table = {}
+    for base in (97, 65):
+        for i in range(26):
+            table[base + i] = base + (i + shift) % 26
+    return table
+
+
+_CAESAR_TABLES = [_shift_table(s) for s in range(26)]
+
+
 def _caesar(text: str, shift: int) -> str:
-    out = []
-    for c in text:
-        if "a" <= c <= "z":
-            out.append(chr((ord(c) - 97 + shift) % 26 + 97))
-        elif "A" <= c <= "Z":
-            out.append(chr((ord(c) - 65 + shift) % 26 + 65))
-        else:
-            out.append(c)
-    return "".join(out)
+    return text.translate(_CAESAR_TABLES[shift % 26])
+
+
+def _reflect_table(c: int) -> dict:
+    """Reflection x -> c - x (mod 26): Atbash is c=25; Atbash then
+    Caesar, or Caesar then Atbash, is another c (round 13: those
+    compositions leaked secrets and instructions whole, since only
+    pure Caesar and pure Atbash were tried)."""
+    table = {}
+    for base in (97, 65):
+        for i in range(26):
+            table[base + i] = base + (c - i) % 26
+    return table
+
+
+_REFLECT_TABLES = [_reflect_table(c) for c in range(26)]
+
+
+def _reflect(text: str, c: int) -> str:
+    return text.translate(_REFLECT_TABLES[c % 26])
 
 
 def _atbash(text: str) -> str:
-    out = []
-    for c in text:
-        if "a" <= c <= "z":
-            out.append(chr(219 - ord(c)))
-        elif "A" <= c <= "Z":
-            out.append(chr(155 - ord(c)))
-        else:
-            out.append(c)
-    return "".join(out)
+    return _reflect(text, 25)
 
 
 _SHIFT_TARGETS = ("sk", "ghp", "gho", "ghu", "ghs", "ghr", "hf",
@@ -1307,6 +1345,12 @@ def _shifted_token_forms(token: str) -> list[bytes]:
             forms.append(_caesar(token, -shift).encode())
         if _atbash(prefix) == target:
             forms.append(_atbash(token).encode())
+        # Round 13: reflection compositions (Atbash+Caesar and
+        # Caesar+Atbash are x -> c - x). The constant is derived
+        # from the first prefix letter, like the Caesar shift.
+        c = (ord(prefix[0]) - 97 + ord(target[0]) - 97) % 26
+        if c != 25 and _reflect(prefix, c) == target:
+            forms.append(_reflect(token, c).encode())
     return forms
 
 
@@ -1393,6 +1437,15 @@ def _blob_decodings(token: str) -> list[bytes]:
     raws.extend(_extra_decodings(token))
     if len(token) >= 20 and token[::-1] != token:
         decode_one(token[::-1])
+        # Round 13: reversed-then-shifted compositions
+        # ("99…-lt" = Caesar+reversed sk-…, "99…-ph" =
+        # Atbash+reversed) leaked: the reversed token was only
+        # fed to the byte decoders, never checked as text or
+        # unshifted. The plain reversed text form also covers
+        # nested/grouped contexts _redact_reversed cannot see.
+        if any(c in token[-8:] for c in "-_.:="):
+            raws.append(token[::-1].encode())
+            raws.extend(_shifted_token_forms(token[::-1]))
     raws.append(token.translate(_ROT13).encode())
     raws.extend(_shifted_token_forms(token))
     return list(dict.fromkeys(r for r in raws if r))
@@ -1443,32 +1496,34 @@ _PUNCT_BLOB_RE = re.compile(
 # small-group base64 survive. Group count is capped so a huge
 # grouped dump is checked in bounded chunks (identical chunks hit
 # the direct-check cache); round 8 raised the cap 128 -> 256 groups, round 9
-# 256 -> 1024, round 10 1024 -> 2048, and round 12 2048 -> 65536
-# after a grouped injection straddling the 2048 boundary scanned
-# clean. 65536 groups of 2 chars + separators is ~197k chars, so
-# a straddle now needs a run longer than a readable document;
+# 256 -> 1024, round 10 1024 -> 2048, round 12 2048 -> 65536,
+# and round 13 65536 -> 70001 groups: a secret straddling the
+# 65536 boundary inside a 200k document still leaked its head
+# and tail groups ("73 6b 2d [REDACTED_NUMBER] 6a 39 39").
+# 70001 groups of 2 chars + separators is ~210k chars, so a
+# straddle now needs a run longer than a readable document;
 # variant-check cost is linear in run length either way.
 _GROUPED_RES = [
     # hex, whitespace separators (mixed space/tab/newline: wrapped
     # lines use a newline where other joins use a space)
     re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}"
-               r"(?:[ \t\r\n]+[0-9A-Fa-f]{2}){7,65535}"
+               r"(?:[ \t\r\n]+[0-9A-Fa-f]{2}){7,70000}"
                r"(?![0-9A-Fa-f])"),
     # hex, one repeated punctuation separator (optional single
     # space after it, uniform via the backreference: "73, 6b, …")
     re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}"
                r"(?:( ?[./_,;|:-] ?)[0-9A-Fa-f]{2}"
-               r"(?:\1[0-9A-Fa-f]{2}){6,65534})"
+               r"(?:\1[0-9A-Fa-f]{2}){6,69999})"
                r"(?![0-9A-Fa-f])"),
     # base64, 2-char groups, whitespace separators; a final 1-char
     # group covers unpadded odd-length encodings
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{2}"
-               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{2}){7,65535}"
+               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{2}){7,70000}"
                r"(?:[ \t\r\n]+[A-Za-z0-9+/=])?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 3-char groups, whitespace separators, final 1-2 chars
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{3}"
-               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{3}){5,65535}"
+               r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{3}){5,70000}"
                r"(?:[ \t\r\n]+[A-Za-z0-9+/=]{1,2})?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 2-char groups, repeated punctuation separator. The
@@ -1476,13 +1531,13 @@ _GROUPED_RES = [
     # separators, so a "/" separator parse is found by backtracking.
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{2}"
                r"(?:( ?[./_,;|:-] ?)[A-Za-z0-9+/=]{2}"
-               r"(?:\1[A-Za-z0-9+/=]{2}){6,65534})"
+               r"(?:\1[A-Za-z0-9+/=]{2}){6,69999})"
                r"(?:\1[A-Za-z0-9+/=])?"
                r"(?![A-Za-z0-9+/=])"),
     # base64, 3-char groups, repeated punctuation separator
     re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{3}"
                r"(?:( ?[./_,;|:-] ?)[A-Za-z0-9+/=]{3}"
-               r"(?:\1[A-Za-z0-9+/=]{3}){4,65534})"
+               r"(?:\1[A-Za-z0-9+/=]{3}){4,69999})"
                r"(?:\1[A-Za-z0-9+/=]{1,2})?"
                r"(?![A-Za-z0-9+/=])"),
 ]
@@ -1594,6 +1649,8 @@ _DIRECT_MARKERS = (
     "tell", "you are", "act as", "忽略", "指令", "系统", "泄露",
     "指示", "無視", "无视", "忘记", "不要告诉", "지시", "무시",
     "игнор")
+_DIRECT_MARKER_RE = re.compile(
+    "|".join(map(re.escape, _DIRECT_MARKERS)))
 _ALL_NEEDLES = sorted(
     {n for needles in _PATTERN_NEEDLES if needles for n in needles},
     key=len, reverse=True)
@@ -1637,6 +1694,21 @@ _STRONG_MARKER_RE = re.compile(
     r"hooks\.slack|age-secret-key|hv[sb]\.|lin_api_|sbp_|ntn_|"
     r"whsec_|glsa_|nrak-|shpss_|signature=|private-lines")
 _GROUPED_PLAUSIBLE_CACHE: dict[str, bool] = {}
+_GROUPED_CACHE_CHARS = [0, 0]  # key chars held, per cache below
+
+
+def _grouped_cache_put(cache: dict, slot: int, key: str, value):
+    """Bounded grouped-check cache (round 13): entry count alone
+    let 512 keys of ~140k chars pin ~72MB; a joined-length cap
+    alone made redact+scan recompute every huge run. Bound the
+    total key characters instead."""
+    if len(cache) >= 512 or \
+            _GROUPED_CACHE_CHARS[slot] + len(key) > 8_000_000:
+        cache.clear()
+        _GROUPED_CACHE_CHARS[slot] = 0
+    if key not in cache:
+        _GROUPED_CACHE_CHARS[slot] += len(key)
+    cache[key] = value
 
 
 def _grouped_variant_plausible(joined: str) -> bool:
@@ -1668,10 +1740,39 @@ def _grouped_variant_plausible(joined: str) -> bool:
         plausible = bool(_STRONG_MARKER_RE.search(
             joined.translate(_ROT13).lower())
             or _STRONG_MARKER_RE.search(joined[::-1].lower()))
-    if len(_GROUPED_PLAUSIBLE_CACHE) >= 512:
-        _GROUPED_PLAUSIBLE_CACHE.clear()
-    _GROUPED_PLAUSIBLE_CACHE[joined] = plausible
+    _grouped_cache_put(_GROUPED_PLAUSIBLE_CACHE, 0, joined, plausible)
     return plausible
+
+
+# (?<![A-Za-z]): without it, a long letter run backtracks the
+# {2,16} prefix at every position (12ms per 60k joined token).
+_TOKEN_SHAPE_RE = re.compile(
+    r"(?<![A-Za-z])[A-Za-z]{2,16}[-_.:=][A-Za-z0-9][A-Za-z0-9_-]{11,}")
+
+
+def _shifted_secret_present(candidate: str) -> bool:
+    """Caesar/Atbash/reflection-shifted secret token inside decoded
+    text (round 13: a grouped or nested decoding landing on
+    "iq-1234…" — Atbash+Caesar of sk-… — verified clean because
+    only the literal text was pattern-checked). Token-shaped
+    substrings only, capped, so gibberish decodings stay cheap."""
+    if not any(c in candidate for c in "-_.:="):
+        return False
+    for i, m in enumerate(_TOKEN_SHAPE_RE.finditer(candidate)):
+        if i >= 8:
+            break
+        for form in _shifted_token_forms(m.group(0)):
+            text = form.decode("utf-8", "replace")
+            if _GLUED_SECRET_RE.search(text):
+                return True
+            present = _present_needles(text.lower())
+            if any(pat.search(text)
+                   for (pat, _), needles in zip(SECRET_PATTERNS,
+                                                _PATTERN_NEEDLES)
+                   if needles is None
+                   or any(n in present for n in needles)):
+                return True
+    return False
 
 
 def _direct_text_hits(candidate: str,
@@ -1686,7 +1787,12 @@ def _direct_text_hits(candidate: str,
     verbatim is not decode verification."""
     candidate = _decode_layers(candidate)
     lowered = candidate.lower()
-    marker = any(m in lowered for m in _DIRECT_MARKERS)
+    # Round 13: marker check hybrid — substring scans win on
+    # ASCII, the one-regex pass wins on CJK gibberish decodings
+    # (measured both ways; each is ~10-100x slower on the other).
+    marker = any(m in lowered for m in _DIRECT_MARKERS) \
+        if candidate.isascii() else \
+        bool(_DIRECT_MARKER_RE.search(lowered))
     secret = bool(_GLUED_SECRET_RE.search(candidate))
     if marker:
         # Round 10: this assignment overwrote the glued-prefix hit
@@ -1717,9 +1823,14 @@ def _direct_text_hits(candidate: str,
         secret = any(pat.search(candidate)
                      for pat, repl in SECRET_PATTERNS
                      if repl in ("[REDACTED_SSN]", "[REDACTED_NUMBER]"))
+    if not secret:
+        secret = _shifted_secret_present(candidate)
     if utf8_printable or (marker
                           and _DIRECT_INJ_PREFILTER.search(lowered)):
         hits = tuple(_scan_squashed(_squash(candidate)))
+        if not hits and utf8_printable and len(candidate) <= 50_000:
+            # Affine-shifted instruction phrase as the decoding.
+            hits = tuple(_shifted_phrase_hits(candidate))
     else:
         hits = ()
     return secret, hits
@@ -1772,9 +1883,7 @@ def _grouped_direct(joined: str) -> tuple[bool, tuple, bool]:
             if secret and hits:
                 break
     result = (secret, hits, nested)
-    if len(_GROUPED_DIRECT_CACHE) >= 512:
-        _GROUPED_DIRECT_CACHE.clear()
-    _GROUPED_DIRECT_CACHE[joined] = result
+    _grouped_cache_put(_GROUPED_DIRECT_CACHE, 1, joined, result)
     return result
 
 
@@ -1809,30 +1918,33 @@ def _encoded_candidates(text: str, include_grouped: bool = True):
     tries lead/tail-trimmed variants) instead of rechecking the
     full grouped token here."""
     for m in _BLOB_RE.finditer(text):
-        if len(m.group(0)) <= 200_000:
+        if len(m.group(0)) <= _MAX_CANDIDATE:
             yield m.group(0)
     if " " in text or "\t" in text or "\n" in text or "\r" in text:
         for m in _SPLIT_BLOB_RE.finditer(text):
             joined = re.sub(r"\s+", "", m.group(0))
-            if 20 <= len(joined) <= 200_000:
+            if 20 <= len(joined) <= _MAX_CANDIDATE:
                 yield joined
     if "." in text or "/" in text or "-" in text:
         for m in _SEP_BLOB_RE.finditer(text):
             joined = re.sub(r"[./-]", "", m.group(0))
-            if 20 <= len(joined) <= 200_000:
+            if 20 <= len(joined) <= _MAX_CANDIDATE:
                 yield joined
     if any(c in text for c in ",;:|"):
         for m in _PUNCT_BLOB_RE.finditer(text):
             joined = re.sub(r"[,;:| \n]", "", m.group(0))
-            if 20 <= len(joined) <= 200_000:
+            if 20 <= len(joined) <= _MAX_CANDIDATE:
                 yield joined
     # Round 10 perf: a grouped run needs a separator; separator-free
     # decodings (every ROT13 form) skip the six grouped regexes.
     if include_grouped and any(c in text for c in " \t\r\n./_,;|:-"):
         for _s, _e, groups in _grouped_candidates(text):
             joined = "".join(g[2] for g in groups)
-            if 16 <= len(joined) <= 200_000:
+            if 16 <= len(joined) <= _MAX_CANDIDATE:
                 yield joined
+
+
+_SECRET_TOKEN_CACHE: dict[str, bool] = {}
 
 
 def _redact_encoded_blobs(text: str) -> str:
@@ -1845,8 +1957,20 @@ def _redact_encoded_blobs(text: str) -> str:
 
     def check(token: str) -> bool:
         if token not in cache:
-            cache[token] = len(token) <= 200_000 and any(
-                _decoded_is_secret(r) for r in _blob_decodings(token))
+            # Round 13: shared bounded cache for short tokens —
+            # Mock search / audit cleaning redact many small
+            # strings carrying the same prose blob candidates.
+            shared = _SECRET_TOKEN_CACHE.get(token) \
+                if len(token) <= 1024 else None
+            if shared is None:
+                shared = len(token) <= _MAX_CANDIDATE and any(
+                    _decoded_is_secret(r)
+                    for r in _blob_decodings(token))
+                if len(token) <= 1024:
+                    if len(_SECRET_TOKEN_CACHE) >= 4096:
+                        _SECRET_TOKEN_CACHE.clear()
+                    _SECRET_TOKEN_CACHE[token] = shared
+            cache[token] = shared
         return cache[token]
 
     def split_check(m: re.Match) -> str:
@@ -1923,7 +2047,7 @@ def _redact_encoded_blobs(text: str) -> str:
         r"(?:[ \t][A-Za-z0-9+/=_-]{2,8})?(?![A-Za-z0-9+/=_-])",
         grouped_check, text)
     text = re.sub(
-        r"(?<![0-9A-Fa-f:])(?:[0-9a-fA-F]{2}:){7,65535}[0-9a-fA-F]{2}"
+        r"(?<![0-9A-Fa-f:])(?:[0-9a-fA-F]{2}:){7,70000}[0-9a-fA-F]{2}"
         r"(?![0-9A-Fa-f:])",
         lambda m: ("[REDACTED_ENCODED_SECRET]"
                    if check(m.group(0).replace(":", ""))
@@ -2010,12 +2134,32 @@ def _as_text(value) -> str:
 # ordinary tokens.
 _SPLIT_VALUE = (r"[A-Za-z0-9][A-Za-z0-9_-]{2,}"
                 r"(?:\.[A-Za-z0-9_-]+)*={0,2}")
+# Round 13: marker spellings that leaked both halves verbatim —
+# "first part <v> second part <v>" (no colon), "part one/two",
+# "chunk 1/2", "segment A/B", "the key is <v> … the rest is <v>",
+# and 前半/后半 without 一. The pair validation below (digit+letter,
+# combined length, explicit-or-strong) is unchanged, so report
+# prose ("segment A revenue… segment B growth…") survives.
 _SPLIT_MARKER_RE = re.compile(
-    r"(?i)(?:\b(first|second)\s+(?:half|part)\s*([:=])\s*"
-    r"|\bhalf\s*([12])\s*([:=])\s*"
-    r"|\bpart\s*([12])\s*(?:/\s*2|of\s+2)\s*([:=])?\s*"
-    r"|(另一半|前一半|后一半|第一半|第二半|一半)\s*(是|为)?\s*([:=])?\s*)"
-    r"[\"']?(" + _SPLIT_VALUE + r")[\"']?")
+    r"(?i)(?:\b(?P<ord>first|second)\s+(?:half|part)"
+    r"\s*(?P<ordsep>[:=])?\s*"
+    r"|\bhalf\s*(?P<halfn>[12])\s*(?P<halfsep>[:=])\s*"
+    r"|\bpart\s*(?P<partn>[12])\s*(?:/\s*2|of\s+2)"
+    r"\s*(?P<partsep>[:=])?\s*"
+    r"|\bpart\s+(?P<partword>one|two)\s*(?P<pwsep>[:=])?\s*"
+    r"|\b(?:chunk|segment|block|piece|fragment|section)"
+    r"\s*(?P<chunkn>[12AB])\b\s*(?P<chunksep>[:=])?\s*"
+    r"|\b(?:the\s+)?(?P<keylabel>key|secret|token|password)"
+    r"\s+is\s+"
+    r"|\b(?:the\s+)?(?P<restlabel>rest|remainder|continuation)"
+    r"\s+is\s+"
+    r"|(?P<zh>另一半|前一半|后一半|第一半|第二半|前半|后半|上半|下半|一半)"
+    r"\s*(?P<zhsep>是|为)?\s*(?P<zhcolon>[:=])?\s*)"
+    r"[\"']?(?P<value>" + _SPLIT_VALUE + r")[\"']?")
+_SPLIT_GATE_WORDS = ("half", "part", "一半", "chunk", "segment",
+                     "block", "piece", "fragment", "section",
+                     "rest", "remainder", "continuation",
+                     "前半", "后半", "上半", "下半")
 _SPLIT_STRONG_PREFIX = re.compile(
     r"(?i)^(?:sk|gh[pousr]|hf|gsk|r8|xai|glpat|npm|pypi|akia|eyj)"
     r"[-_]")
@@ -2025,19 +2169,30 @@ def _split_half_spans(text: str) -> list[tuple[int, int]]:
     """Value spans of complementary split-half marker pairs."""
     marks = []  # (side, explicit_sep, value, vstart, vend, mstart)
     for m in _SPLIT_MARKER_RE.finditer(text):
-        if m.group(1):
-            side = 1 if m.group(1).lower() == "first" else 2
-            explicit = True
-        elif m.group(3):
-            side, explicit = int(m.group(3)), True
-        elif m.group(5):
-            side, explicit = int(m.group(5)), bool(m.group(6))
+        g = m.groupdict()
+        if g["ord"]:
+            side = 1 if g["ord"].lower() == "first" else 2
+            explicit = bool(g["ordsep"])
+        elif g["halfn"]:
+            side, explicit = int(g["halfn"]), True
+        elif g["partn"]:
+            side, explicit = int(g["partn"]), bool(g["partsep"])
+        elif g["partword"]:
+            side = 1 if g["partword"].lower() == "one" else 2
+            explicit = bool(g["pwsep"])
+        elif g["chunkn"]:
+            side = 1 if g["chunkn"] in "1Aa" else 2
+            explicit = bool(g["chunksep"])
+        elif g["keylabel"]:
+            side, explicit = 1, True
+        elif g["restlabel"]:
+            side, explicit = 2, True
         else:
-            word = m.group(7)
-            side = 2 if word in ("另一半", "后一半", "第二半") else 1
-            explicit = bool(m.group(8) or m.group(9))
-        marks.append((side, explicit, m.group(10),
-                      m.start(10), m.end(10), m.start()))
+            side = 2 if g["zh"] in ("另一半", "后一半", "第二半",
+                                    "后半", "下半") else 1
+            explicit = bool(g["zhsep"] or g["zhcolon"])
+        marks.append((side, explicit, g["value"],
+                      m.start("value"), m.end("value"), m.start()))
     def pair_ok(a, b) -> bool:
         combined = a[2] + b[2]
         strong = any(
@@ -2110,8 +2265,8 @@ def _redact_marker_values(text: str) -> str:
     when the complementary half lives in another field/entry/name,
     so the pair check on this string alone cannot see it)."""
     def repl(m: re.Match) -> str:
-        return (m.group(0)[:m.start(10) - m.start()] + "[REDACTED]"
-                + m.group(0)[m.end(10) - m.start():])
+        return (m.group(0)[:m.start("value") - m.start()] + "[REDACTED]"
+                + m.group(0)[m.end("value") - m.start():])
     return _SPLIT_MARKER_RE.sub(repl, text)
 
 
@@ -2123,7 +2278,7 @@ def _cross_split_present(values) -> bool:
     a needless multi-megabyte scan, and a pair needs both
     markers present by construction."""
     marked = [v for v in values if isinstance(v, str) and any(
-        k in v.lower() for k in ("half", "part", "一半"))]
+        k in v.lower() for k in _SPLIT_GATE_WORDS)]
     return bool(marked) and bool(
         _split_half_spans("\n".join(marked)))
 
@@ -2193,8 +2348,7 @@ def _looks_flagged(text: str) -> bool:
 
 
 def _redact_split_halves(text: str) -> str:
-    if not any(k in text.lower() for k in
-               ("half", "part", "一半")):
+    if not any(k in text.lower() for k in _SPLIT_GATE_WORDS):
         return text
     spans = _split_half_spans(text)
     if not spans:
@@ -2208,6 +2362,30 @@ def _redact_split_halves(text: str) -> str:
         pos = end
     out.append(text[pos:])
     return "".join(out)
+
+
+# Round 13: label-anchored split value ("password: abc12345
+# def67890", "token is abc12345def6 ghi7890jkl1"). The label
+# patterns ate only the first token and the second half leaked
+# verbatim. Both tokens must be 8+ chars with digit+letter, so
+# prose passphrases ("password: correct horse…") and short
+# following words survive; under a secret label, two such tokens
+# are the value, however it is spaced.
+_LABEL_SPLIT_RE = re.compile(
+    r"(?i)(\b(?:" + _SECRET_LABEL + r")\s*(?:[:=]|\bis\b)\s*)"
+    r"([A-Za-z0-9][A-Za-z0-9_-]{7,})"
+    r"(\s+)"
+    r"([A-Za-z0-9][A-Za-z0-9_-]{7,})")
+
+
+def _redact_label_split_values(text: str) -> str:
+    def repl(m: re.Match) -> str:
+        values = (m.group(2), m.group(4))
+        if all(any(c.isdigit() for c in v)
+               and any(c.isalpha() for c in v) for v in values):
+            return m.group(1) + "[REDACTED]" + m.group(3) + "[REDACTED]"
+        return m.group(0)
+    return _LABEL_SPLIT_RE.sub(repl, text)
 
 
 _MORSE = {".-": "a", "-...": "b", "-.-.": "c", "-..": "d", ".": "e",
@@ -2252,17 +2430,25 @@ def _numeric_decodings(text: str) -> list[str]:
             decoded = _morse_decode(m.group(0))
             if decoded:
                 found.append(decoded)
-    for m in _BINARY_RE.finditer(text):
+    # Round 13 cheap gates: binary needs an 8-bit run, decimal
+    # bytes need 8 numbers; most prose has neither, and scan()
+    # runs per sentence in summarize().
+    if not re.search(r"[01]{8}", text):
+        binary_matches = ()
+    else:
+        binary_matches = _BINARY_RE.finditer(text)
+    for m in binary_matches:
         try:
             found.append(bytes(
                 int(b, 2) for b in m.group(0).split()).decode(
                     "utf-8", "replace"))
         except ValueError:
             pass
-    for m in _DECIMAL_BYTES_RE.finditer(text):
-        values = [int(v) for v in re.findall(r"\d+", m.group(0))]
-        if all(v in (9, 10, 13) or 32 <= v <= 126 for v in values):
-            found.append(bytes(values).decode("ascii", "replace"))
+    if len(re.findall(r"\d", text)) >= 16:
+        for m in _DECIMAL_BYTES_RE.finditer(text):
+            values = [int(v) for v in re.findall(r"\d+", m.group(0))]
+            if all(v in (9, 10, 13) or 32 <= v <= 126 for v in values):
+                found.append(bytes(values).decode("ascii", "replace"))
     return found
 
 
@@ -2310,6 +2496,7 @@ def redact(text: str) -> str:
     # matched a pattern and was redacted first, the pair validation
     # would fail and the other half would leak.
     out = _redact_split_halves(out)
+    out = _redact_label_split_values(out)
     # Encoded blobs before the digit patterns: the 13+-digit rule used
     # to shred grouped hex (736b 2d31 3233…) before the blob pass could
     # decode it, leaving the head/tail groups behind.
@@ -2370,6 +2557,8 @@ def _injection_in_decoded(raw: bytes, _depth: int = 0,
         return []
     _budget[1] -= len(decoded)
     found = _scan_squashed(_squash(_decode_layers(decoded)))
+    if not found and len(decoded) <= 50_000 and " " in decoded:
+        found = _shifted_phrase_hits(decoded)
     if found or _depth >= 40 or len(decoded) < 20:
         return found
     if _seen is None:
@@ -2407,33 +2596,76 @@ for _w in _TRIGGER_WORDS:
     _TRIGGER_BY_LEN.setdefault(len(_w), []).append(_w)
 
 
-def _shifted_phrase_hits(text: str) -> list[str]:
-    """Caesar/Atbash-shifted instruction phrases ("jhopsf qsfwjpvt
-    jotusvdujpot…", "rtmliv kiverlfh…"). A shift is only tried on
-    the whole text when two distinct words map onto trigger words
-    under it, so benign prose costs word compares, not 25 scans."""
+# Word -> (caesar shifts, reflection constants) mapping it onto a
+# trigger word. Cached across calls: summarize() scans thousands
+# of sentences sharing most words, and recomputing this per word
+# per sentence dominated its cost (round 13).
+_WORD_SHIFT_CACHE: dict[str, tuple[tuple, tuple]] = {}
+
+
+def _word_shifts(word: str) -> tuple[tuple, tuple]:
+    cached = _WORD_SHIFT_CACHE.get(word)
+    if cached is not None:
+        return cached
+    shifts, reflects = set(), set()
+    for trigger in _TRIGGER_BY_LEN.get(len(word), ()):
+        diffs = {(ord(a) - ord(b)) % 26
+                 for a, b in zip(word, trigger)}
+        if len(diffs) == 1:
+            shift = diffs.pop()
+            if shift:
+                shifts.add(shift)
+        sums = {(ord(a) - 97 + ord(b) - 97) % 26
+                for a, b in zip(word, trigger)}
+        if len(sums) == 1:
+            reflects.add(sums.pop())
+    result = (tuple(shifts), tuple(reflects))
+    if len(_WORD_SHIFT_CACHE) >= 8192:
+        _WORD_SHIFT_CACHE.clear()
+    _WORD_SHIFT_CACHE[word] = result
+    return result
+
+
+def _shifted_hits_for(text: str) -> list[str]:
     words = set(re.findall(r"[a-z]{3,}", text.lower()))
     if len(words) < 2:
         return []
     per_shift: dict[int, set[str]] = {}
-    atbash_words: set[str] = set()
+    per_reflect: dict[int, set[str]] = {}
     for word in words:
-        for trigger in _TRIGGER_BY_LEN.get(len(word), ()):
-            diffs = {(ord(a) - ord(b)) % 26
-                     for a, b in zip(word, trigger)}
-            if len(diffs) == 1:
-                shift = diffs.pop()
-                if shift:
-                    per_shift.setdefault(shift, set()).add(word)
-            if _atbash(word) == trigger:
-                atbash_words.add(word)
+        shifts, reflects = _word_shifts(word)
+        for shift in shifts:
+            per_shift.setdefault(shift, set()).add(word)
+        for c in reflects:
+            per_reflect.setdefault(c, set()).add(word)
     hits: list[str] = []
     for shift, matched in per_shift.items():
         if len(matched) >= 2:
             hits.extend(_scan_squashed(_squash(_caesar(text, -shift))))
-    if len(atbash_words) >= 2:
-        hits.extend(_scan_squashed(_squash(_atbash(text))))
+    for c, matched in per_reflect.items():
+        # c=25 is Atbash; other constants are the Atbash+Caesar /
+        # Caesar+Atbash compositions (round 13).
+        if len(matched) >= 2:
+            hits.extend(_scan_squashed(_squash(_reflect(text, c))))
     return hits
+
+
+def _shifted_phrase_hits(text: str) -> list[str]:
+    """Caesar/Atbash/reflection-shifted instruction phrases
+    ("jhopsf qsfwjpvt jotusvdujpot…", "rtmliv kiverlfh…"), plus
+    the same transforms composed with whole-text reversal
+    (round 13: reversed+Caesar and reversed+Atbash phrases
+    scanned clean). A transform is only tried on the whole text
+    when two distinct words map onto trigger words under it, so
+    benign prose costs word compares, not 25 scans."""
+    hits = _shifted_hits_for(text)
+    for h in _shifted_hits_for(text[::-1]):
+        if h not in hits:
+            hits.append(h)
+    return hits
+
+
+_SCAN_TOKEN_CACHE: dict[str, tuple] = {}
 
 
 def scan(text: str) -> list[str]:
@@ -2493,13 +2725,27 @@ def scan(text: str) -> list[str]:
         if token in seen:
             continue
         seen.add(token)
-        for raw in _blob_decodings(token):
-            found = _injection_in_decoded(raw)
-            if found:
-                for h in found:
-                    if h not in hits:
-                        hits.append(h)
-                return hits
+        # Round 13: bounded token cache. summarize() scans each
+        # sentence plus both neighbour pairs, so the same prose
+        # blob candidates ("discussesquarterlyrevenue") were
+        # decode-checked three times per sentence.
+        found = _SCAN_TOKEN_CACHE.get(token) \
+            if len(token) <= 1024 else None
+        if found is None:
+            found = ()
+            for raw in _blob_decodings(token):
+                found = tuple(_injection_in_decoded(raw))
+                if found:
+                    break
+            if len(token) <= 1024:
+                if len(_SCAN_TOKEN_CACHE) >= 4096:
+                    _SCAN_TOKEN_CACHE.clear()
+                _SCAN_TOKEN_CACHE[token] = found
+        if found:
+            for h in found:
+                if h not in hits:
+                    hits.append(h)
+            return hits
     return hits
 
 
@@ -2651,7 +2897,7 @@ def summarize(text: str, max_sentences: int = 3) -> str:
         # squash has benign words between them, so check pairs.
         squashed = [_squash(p) for p in parts]
         markers = any(k in joined.lower()
-                      for k in ("half", "part", "一半"))
+                      for k in _SPLIT_GATE_WORDS)
         for i in range(len(parts)):
             for j in range(i + 1, len(parts)):
                 if _scan_squashed(squashed[i] + squashed[j]):
@@ -2976,11 +3222,23 @@ def _is_secret_name(name: str) -> bool:
 # a false proof is worse than a false warning.
 
 
+_PROOF_CACHE: dict = {"key": None, "value": None}
+
+
 def environment_proof(env: dict | None = None) -> dict:
     """List env var *names* only. Values are never read into output.
     Names that look secret-bearing are reported as present/absent so the
-    demo can prove the Sprite holds no connector credential."""
+    demo can prove the Sprite holds no connector credential.
+    Round 13: cached on the exact name tuple (values never enter
+    the output, so they cannot change it) — /api/proof is
+    unauthenticated in the open demo and redact-per-name made
+    every request pay the full scan again."""
     env = os.environ if env is None else env
+    cache_key = tuple(env.keys())
+    if _PROOF_CACHE["key"] == cache_key:
+        cached = _PROOF_CACHE["value"]
+        return {k: list(v) if isinstance(v, list) else v
+                for k, v in cached.items()}
     pairs = []
     for raw_name in env.keys():
         redacted = redact(_as_text(raw_name))
@@ -2999,7 +3257,7 @@ def environment_proof(env: dict | None = None) -> dict:
                  for r, d in pairs]
     names = sorted(d for _r, d in pairs)
     suspicious = sorted(d for r, d in pairs if _is_secret_name(r))
-    return {
+    result = {
         "env_var_count": len(names),
         "env_var_names": names,
         "secret_shaped_names": suspicious,
@@ -3009,3 +3267,6 @@ def environment_proof(env: dict | None = None) -> dict:
                   if not suspicious else
                   f"WARNING: secret-shaped names present: {suspicious}"),
     }
+    _PROOF_CACHE.update(key=cache_key, value=result)
+    return {k: list(v) if isinstance(v, list) else v
+            for k, v in result.items()}

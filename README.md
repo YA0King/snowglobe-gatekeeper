@@ -363,3 +363,41 @@ of 4000 benign sentences takes ~6s locally (quantified, not yet
 optimized). This round is redeployed to the live demo (acceptance:
 box-connector source, 9 hints, no safe_text, send_email refused,
 chain_valid=true); it does not claim the project is vulnerability-free.
+
+### Round-13 hardening (2027-01-01, redeployed)
+
+Round-12 residuals revisited plus new angles, fixed locally:
+encoded-candidate cap 200k -> 600k (b64^31-34 secret and
+b64^29-31 injection now caught; 36+ layers still exceed the
+cap), grouped cap 65536 -> 70001 groups (a secret straddling
+the old boundary inside a 200k document leaked head/tail
+groups; a straddle now needs a >210k run), split-marker
+spellings that leaked both halves ("first part … second part"
+without colon, "part one/two", "chunk 1/2", "segment A/B",
+"the key is … the rest is …", 前半/后半) and label-anchored
+two-token values ("password: abc12345 def67890"), Mock search
+raw-substring prefilter replacing the 2000-file scan cap
+(match at file 19999 found in ~0.06s; oracle stays closed;
+remaining bound 2000 redact-verified candidates per query),
+and summarize of 4000 benign sentences ~6s -> ~3s (translate
+tables for Caesar/Atbash, word/token caches). New angles:
+affine (Atbash+Caesar / Caesar+Atbash) and reversed+shifted
+compositions for secrets and instructions (plain, grouped and
+base64-wrapped), a BEGIN PRIVATE KEY flood ReDoS (~39s ->
+<1s; key-type span bounded), gateway JSON recursion/int bombs
+fail-closed as ValueError, environment-proof caching on the
+name tuple, per-IP /api/* rate limiting (240/min) for the
+open demo, and O(1) auth-throttle eviction. Local suite: 169
+tests, all passing, including benign controls; poisoned
+sample still flags 9 hints (local acceptance: no safe_text,
+send_email refused, chain_valid=true). Known residuals:
+nesting of 36+ layers, a grouped secret straddling a
+>70001-group boundary (>210k run), unmarked split/reversed
+values with no marker or label, non-uniform
+whitespace-joined trailing letters chunks beyond the first,
+Mock search missing a genuine hit after 2000 raw-only
+candidates, and audit-log growth under request flood (rate
+limited, not rotated). This round is redeployed on the live
+Sprite (169 tests, acceptance 11/11: box-connector, 9 hints,
+no safe_text, send_email refused, chain_valid=true); it does
+not claim the project is vulnerability-free.
