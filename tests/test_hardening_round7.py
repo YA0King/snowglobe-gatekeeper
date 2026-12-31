@@ -435,8 +435,9 @@ def test_grouped_body_multiple_trailing_letters_chunks():
 def test_known_residuals_pinned():
     # Documented residuals, pinned so a future fix flips this
     # test instead of silently changing the claim: nesting of
-    # 26+ layers (round 9 raised the depth cap 12 -> 20,
-    # round 10 raised it 20 -> 24; this pin moved 22 -> 26), a split with no explicit
+    # 32+ layers (round 12 raised the depth cap 24 -> 40 and the
+    # candidate cap to the 200k document cap; 32 layers of this
+    # secret no longer fit a readable document), a split with no explicit
     # markers, and a reversed value with no marker are
     # indistinguishable from
     # ordinary tokens / benign nesting at the current bounds.
@@ -445,11 +446,11 @@ def test_known_residuals_pinned():
     # indistinguishable from the prose words after a secret;
     # uniform and punctuation-joined tails are eaten (above).
     lvl = SECRET
-    for _ in range(26):
+    for _ in range(32):
         lvl = _b64(lvl)
     assert lvl in redact("key " + lvl + " end")
     lvl = PHRASE
-    for _ in range(26):
+    for _ in range(32):
         lvl = _b64(lvl)
     assert not scan("note " + lvl)
     assert "1234567890ab" in redact("note 1234567890ab cdefghij1234 end")

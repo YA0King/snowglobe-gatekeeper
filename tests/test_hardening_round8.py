@@ -209,9 +209,10 @@ def test_benign_controls_intact():
 def test_known_residuals_pinned():
     # Documented residuals, pinned so a future fix flips this
     # test instead of silently changing the claim. A grouped
-    # secret straddling the 2048-group chunk boundary inside a
-    # longer run: neither chunk alone decode-verifies, so
-    # fragments remain. Non-uniform whitespace-joined trailing
+    # secret straddling the old 2048-group chunk boundary inside
+    # a longer run: round 12 raised the chunk cap to 65536
+    # groups, so this now decode-verifies and is redacted
+    # (asserted below); a straddle past 65536 groups remains. Non-uniform whitespace-joined trailing
     # letters chunks beyond the first remain indistinguishable
     # from the prose words after a secret. Nesting of 26+
     # layers, a split with no explicit markers, and a reversed
@@ -220,5 +221,5 @@ def test_known_residuals_pinned():
                   ).encode().hex()
     run = _grouped(benign_hex[:4088] + SECRET.encode().hex(), 2)
     assert len(run.split()) > 2048
-    assert "6b" in redact("note " + run + " end")
+    assert "6b" not in redact("note " + run + " end")
     assert "ijkl" in redact("key sk 12345 67890ab cdefgh ijkl end")
