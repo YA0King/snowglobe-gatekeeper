@@ -434,25 +434,16 @@ def test_grouped_body_multiple_trailing_letters_chunks():
 
 def test_known_residuals_pinned():
     # Documented residuals, pinned so a future fix flips this
-    # test instead of silently changing the claim: nesting of
-    # 36+ layers (round 13 raised the candidate cap 200k -> 600k,
-    # so 32-34 layers are now caught; 36 layers of this secret
-    # exceed even that), a split with no explicit
-    # markers, and a reversed value with no marker are
-    # indistinguishable from
-    # ordinary tokens / benign nesting at the current bounds.
-    # Likewise non-uniform whitespace-joined trailing letters
-    # chunks beyond the first ("… cdefgh ijkl") are
+    # test instead of silently changing the claim. Round 14
+    # fixed the 36+ layer nesting residual pinned here before
+    # (pure-blob peeling past the candidate cap; see
+    # test_hardening_round14.py). Remaining: a split with no
+    # explicit markers or join operator, and a reversed value
+    # with no marker, are indistinguishable from ordinary
+    # tokens. Likewise non-uniform whitespace-joined trailing
+    # letters chunks beyond the first ("… cdefgh ijkl") are
     # indistinguishable from the prose words after a secret;
     # uniform and punctuation-joined tails are eaten (above).
-    lvl = SECRET
-    for _ in range(36):
-        lvl = _b64(lvl)
-    assert lvl in redact("key " + lvl + " end")
-    lvl = PHRASE
-    for _ in range(36):
-        lvl = _b64(lvl)
-    assert not scan("note " + lvl)
     assert "1234567890ab" in redact("note 1234567890ab cdefghij1234 end")
     assert VALUE[::-1] in redact(f"note {VALUE[::-1]} end")
     assert "ijkl" in redact("key sk 12345 67890ab cdefgh ijkl end")

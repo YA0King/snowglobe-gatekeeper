@@ -260,15 +260,7 @@ def test_known_residuals_pinned():
     # indistinguishable from ordinary tokens.
     assert "1234567890ab" in redact(
         "note 1234567890ab cdefghij1234 end")
-    # Grouped straddle past 70001 groups needs a >210k run,
-    # beyond the 200k readable document; tail groups can remain.
-    hx = SECRET.encode().hex()
-    groups = [hx[i:i + 2] for i in range(0, len(hx), 2)]
-    doc = " ".join(["aa"] * 69980 + groups + ["bb"] * 20)
-    assert "6a 39 39" in redact(doc)
-    # Mock search: 2000 redact-verified candidates per query;
-    # a genuine hit after 2000 raw-only matches can be missed.
-    many = {f"file{i}": "key sk-needle1234567890abcdefghij99 end"
-            for i in range(2001)}
-    many["file2000"] = "needle here"
-    assert MockBoxClient(many).search("needle") == []
+    # Round 14 fixed the grouped-straddle and Mock-search
+    # residuals pinned here in round 13 (overlapping windows;
+    # 10000 candidates / 2M verified chars) — see
+    # test_hardening_round14.py.
