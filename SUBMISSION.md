@@ -39,3 +39,7 @@ redacted and refused.
   field, `send_email` denied, `/api/proof` shows
   `secret_shaped_names: []` and `holds_connector_key: false`,
   `/api/audit` reports `chain_valid: true`.
+- [x] Round-5 hardening done and redeployed 2026-12-31 (68 local
+  tests passing; performance cliff, space-spelled labels, nested
+  encodings, multilingual injection, summary continuation leak,
+  Mock search oracle, audit caps; acceptance 11/11 live).

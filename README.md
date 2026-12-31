@@ -125,3 +125,23 @@ service restarted) and re-verified live: acceptance check 11/11 —
 `/api/list` source `box-connector`, summarize flags 9 injection
 hints with no `safe_text`, `send_email` denied, `/api/proof` clean,
 `/api/audit` `chain_valid: true`.
+
+## Round-5 hardening (2026-12-31, redeployed)
+A fifth self-audit round fixed, locally: a quadratic split-blob
+backtracking cliff (`redact("A"*20000)` went from >6s to ~0.03s),
+space-spelled secret labels (`api key:`, `secret key is`,
+`pass word:`), XML element values, signed-URL params
+(`?sig=`/`?signature=`/`?auth=`/`?key=`), `Bearer:` colon form,
+nested encodings (double-base64, base64-of-hex, hex-of-base64,
+ROT13-of-base64, `./-`-split base64; bounded recursion, depth 2),
+injection synonyms and multilingual ignore-instructions forms
+(Spanish/French/German/Portuguese/Italian/Japanese/Korean/Russian),
+a summary continuation-half leak, control characters and path
+separators in output file names, a Mock search oracle (search now
+matches redacted text only), and unbounded audit field sizes.
+Local suite: 68 tests, all passing. Redeployed to the same Sprite
+on 2026-12-31 (old build backed up as *.bak-20261231e, remote
+hashes match local, py_compile OK, http service restarted) and
+re-verified live: acceptance check 11/11 — source `box-connector`,
+9 injection hints, no `safe_text`, `send_email` denied,
+`chain_valid: true`.

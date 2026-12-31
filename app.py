@@ -144,6 +144,13 @@ def sanitize_entries(entries) -> list[dict]:
         for key in ("type", "id", "name", "modified_at"):
             if key in entry:
                 item[key] = redact(str(entry[key])[:2000])[:500]
+        if "name" in item:
+            # A display name is not a path (round 5): "../../etc/passwd"
+            # and embedded newlines/tabs went out verbatim, a traversal
+            # lookalike / log-forging channel for whoever prints it.
+            # Control chars (ESC etc.) are already stripped by redact.
+            for ch in "/\\\n\r\t":
+                item["name"] = item["name"].replace(ch, "_")
         size = entry.get("size")
         if isinstance(size, (int, float)) and not isinstance(size, bool) \
                 and size == size and abs(size) != float("inf") \

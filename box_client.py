@@ -284,12 +284,19 @@ class MockBoxClient:
                 list(self._files.items())[:limit]]
 
     def search(self, query: str, limit: int = 20) -> list[dict]:
+        # Match against redacted text only (round 5): matching raw
+        # content made search an oracle — querying substrings of a
+        # planted secret confirmed it piece by piece even though the
+        # secret itself was never returned. (The real Box gateway
+        # searches server-side; that side is a documented residual.)
+        from agent import redact
+
         q = str(query).casefold()
         if not q:
             return []
         limit = self._clamp(limit, 20)
         return [e for e in self.list_folder(limit=10_000)
-                if q in self._files[e["id"]].casefold()][:limit]
+                if q in redact(self._files[e["id"]]).casefold()][:limit]
 
     def read_file_text(self, file_id: str, max_bytes: int = 200_000) -> str:
         return self._files[file_id][:_clamp_bytes(max_bytes)]

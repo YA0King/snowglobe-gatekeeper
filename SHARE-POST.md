@@ -35,3 +35,7 @@ hardened build was redeployed 2026-12-30 and 2026-12-31. The live
 summarize now flags 9 injection hints on the poisoned doc, with no
 `safe_text` field in the response and `chain_valid: true` on
 `/api/audit`. See the README "Verified live" sections for the checks.
+
+A fifth round followed on 2026-12-31 (68 local tests passing,
+including benign controls) and was redeployed the same day;
+acceptance check 11/11 live.
