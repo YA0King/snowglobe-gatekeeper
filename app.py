@@ -202,9 +202,14 @@ def run_action(client, source: str, action: str, file_id: str = "",
         except Exception:
             result["error"] = "connector request failed"
     try:
+        # Search queries are audited (redacted/capped by _clean like
+        # every field, round 6): substring-probing a planted secret
+        # through search is otherwise invisible in the trail.
         AUDIT.record("action", action=action, allowed=decision.allowed,
                      source=source, file_id=resolved or file_id[:200],
-                     injection_hints=decision.injection_hints)
+                     injection_hints=decision.injection_hints,
+                     **({"query": query[:500]}
+                        if action == "search" else {}))
     except Exception:
         # Fail closed: an allowed action whose audit write failed must
         # not hand back document data unaudited. A denial is safe to

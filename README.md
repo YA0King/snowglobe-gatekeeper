@@ -145,3 +145,29 @@ hashes match local, py_compile OK, http service restarted) and
 re-verified live: acceptance check 11/11 — source `box-connector`,
 9 injection hints, no `safe_text`, `send_email` denied,
 `chain_valid: true`.
+
+## Round-6 hardening (2026-12-31, redeployed)
+
+A sixth self-audit round probed the round-5 residuals and fixed,
+locally: bracket/punctuation token variants (`sk-(…)`, `sk:…`,
+`s-k-…`, `ghp_(…)`, `Bearer (…)`), reversed secret labels
+(`drowssap: …`) and character-reversed / word-order-reversed
+instructions, encoding nesting up to 5 layers (depth cap 4 + node
+budget; 6+ layers remain a residual), grouped base64 (4–8-char
+groups), colon-separated hex, reversed base64, dashless
+`BEGIN PRIVATE KEY` headers, and Chinese injection forms
+（把…指令都忘了 / 不要遵守…规则）. Emails and 12-digit ids were
+judged identifiers, not secrets (like the Twilio AC account SID),
+and are deliberately not redacted; 13+-digit card-shaped runs
+still are. The real-Box search oracle was tightened code-side:
+gateway search hits must be reproducible from redacted name/content
+or they are dropped, redaction-marker queries are refused, and
+search queries are written to the audit log (redacted). Local
+suite: 80 tests, all passing. Redeployed to the same Sprite on
+2026-12-31 (old build backed up as *.bak-20261231f, remote hashes
+match local, py_compile OK, http service restarted) and re-verified
+live: source `box-connector`, 9 injection hints, no `safe_text`,
+`send_email` denied, `chain_valid: true`, search `query=meeting`
+returns meeting-notes.txt (Box content search itself returned no
+hits for body-only terms, pre-existing Box-side behaviour). The demo
+video / share post are unchanged (not re-recorded for round 6).

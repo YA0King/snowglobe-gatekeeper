@@ -39,3 +39,9 @@ summarize now flags 9 injection hints on the poisoned doc, with no
 A fifth round followed on 2026-12-31 (68 local tests passing,
 including benign controls) and was redeployed the same day;
 acceptance check 11/11 live.
+
+A sixth round followed on 2026-12-31 (80 local tests passing) and
+was redeployed the same day; live re-verified (9 hints,
+`send_email` denied, `chain_valid: true`). The demo video above
+still shows the earlier build. This note is a local draft update,
+not part of the posted text.

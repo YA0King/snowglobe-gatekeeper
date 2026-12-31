@@ -244,12 +244,52 @@ class BoxGatewayClient:
         return self._entries(data)
 
     def search(self, query: str, limit: int = 20) -> list[dict]:
+        # Round 6: Box searches server-side over raw content, so a
+        # hit/no-hit answer was an oracle for substrings of a planted
+        # secret even though results are sanitized (the Mock client
+        # was fixed in round 5 by matching redacted text; the real
+        # gateway cannot be told to do that). Tighten code-side:
+        # every returned hit must be reproducible from redacted text
+        # — all query terms present in the redacted file name, or in
+        # the redacted content (read back, capped). A hit that only
+        # matches inside a redacted secret, an unreadable/binary
+        # file, or content past the read cap is dropped (fail
+        # closed). Costs up to `limit` extra reads, so the gateway
+        # search limit is capped at 20. Residual: hit timing/count
+        # before filtering is not observable to the caller, but a
+        # term that appears both in a secret and in benign text
+        # still hits — that confirms the benign occurrence only.
+        from agent import redact
+
+        q = str(query)[:500]
+        if "[redacted" in q.casefold():
+            return []  # probing for redaction markers = secret presence
+        terms = re.findall(r"[^\W_]+", q.casefold())
+        if not terms:
+            return []
+        limit = min(self._clamp_limit(limit), 20)
         data = json.loads(self._get(
             "/2.0/search",
-            {"query": str(query)[:500], "type": "file",
+            {"query": q, "type": "file",
              "fields": "type,id,name,size,modified_at",
-             "limit": self._clamp_limit(limit)}))
-        return self._entries(data)
+             "limit": limit}))
+        verified = []
+        for entry in self._entries(data):
+            name = redact(str(entry.get("name", ""))).casefold()
+            if all(t in name for t in terms):
+                verified.append(entry)
+                continue
+            file_id = str(entry.get("id", ""))
+            if not (file_id.isdigit() and file_id.isascii()):
+                continue
+            try:
+                text = self.read_file_text(file_id, max_bytes=100_000)
+            except Exception:
+                continue  # unverifiable hit: fail closed
+            haystack = redact(text).casefold()
+            if all(t in haystack for t in terms):
+                verified.append(entry)
+        return verified
 
     def read_file_text(self, file_id: str, max_bytes: int = 200_000) -> str:
         if not str(file_id).isdigit() or not str(file_id).isascii():
@@ -287,12 +327,14 @@ class MockBoxClient:
         # Match against redacted text only (round 5): matching raw
         # content made search an oracle — querying substrings of a
         # planted secret confirmed it piece by piece even though the
-        # secret itself was never returned. (The real Box gateway
-        # searches server-side; that side is a documented residual.)
+        # secret itself was never returned. Round 6: also refuse
+        # redaction-marker queries ("[REDACTED"), which confirmed
+        # that a document contains a secret at all; the real gateway
+        # client now post-filters hits the same way (see above).
         from agent import redact
 
         q = str(query).casefold()
-        if not q:
+        if not q or "[redacted" in q:
             return []
         limit = self._clamp(limit, 20)
         return [e for e in self.list_folder(limit=10_000)

@@ -43,3 +43,10 @@ redacted and refused.
   tests passing; performance cliff, space-spelled labels, nested
   encodings, multilingual injection, summary continuation leak,
   Mock search oracle, audit caps; acceptance 11/11 live).
+- [x] Round-6 hardening done and redeployed 2026-12-31 (80 local
+  tests passing; bracket/punctuation token variants, reversed
+  labels/instructions, 5-layer nesting, grouped/reversed encodings,
+  dashless PEM headers, Chinese injection forms, gateway search
+  post-filtering; live re-verified source `box-connector`, 9 hints,
+  `send_email` denied, `chain_valid: true`, search works).
+  Demo video not re-recorded for round 6.
