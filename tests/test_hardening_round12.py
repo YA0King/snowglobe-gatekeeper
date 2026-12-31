@@ -228,8 +228,11 @@ def test_known_residuals_pinned():
     # Unmarked split with no join operator / markers remains
     # indistinguishable from ordinary tokens.
     assert "1234567890ab" in redact("note 1234567890ab cdefghij1234 end")
-    # Mock search scan cap: a match past 2000 files is missed
-    # (bounded scan beats an unbounded redaction DoS).
+    # Mock search scan cap: round 13 replaced the 2000-file scan
+    # cap with a raw-substring prefilter, so a match past 2000
+    # files is now found (see round-13 tests). The remaining
+    # bound is 2000 redact-verified candidates per query.
     many = {f"file{i}": "quarterly notes" for i in range(2001)}
     many["file2000"] = "needle here"
-    assert MockBoxClient(many).search("needle") == []
+    assert [e["id"] for e in MockBoxClient(many).search("needle")] \
+        == ["file2000"]
