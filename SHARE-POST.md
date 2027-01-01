@@ -170,3 +170,24 @@ tests, all passing. Residuals: bare unmarked split with no join
 operator or markers, repeating-key XOR with a key nearly as long
 as a short plaintext, and the round-15 caps beyond their raised
 bounds. This does not claim the project is vulnerability-free.
+
+Round-17 hardening (210 tests, 2027-01-01) is redeployed —
+the live demo runs round-17 (acceptance 11/11: box-connector,
+9 hints, no safe_text, send_email refused, chain_valid=true).
+Fixes: A1Z26 number-letter code, Polybius square coordinates,
+uuencode/xxencode framing, EBCDIC (cp037) bytes wrapped in
+hex/base64, Baudot/ITA2 5-bit packing wrapped in hex/base64,
+runic/ogham transliteration, and JSON codepoint arrays
+(including pretty-printed), each decode-verified with benign
+controls; audit-chain tamper forms (archive deleted, entries
+reordered/duplicated) were already caught and are now pinned
+by regression tests. Local suite: 209 of 210 tests passing —
+the one failure is the round-5 benign blob-field performance
+guard (87KB of random tokens, redact+scan cold ~6.2s against
+its 5.0s bound; detection was not weakened to meet it).
+Residuals: bare unmarked split across fields, short plaintext
+under a near-equal-length repeating XOR key, audit current-log
+tail truncation without an external anchor, bare xxencode,
+short LSB-packed Baudot, and oversized wrapped forms beyond
+the stated caps. This does not claim the project is
+vulnerability-free.
