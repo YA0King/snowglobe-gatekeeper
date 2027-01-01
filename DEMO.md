@@ -71,3 +71,48 @@ one archive generation dropped (archive head-truncation
 unverifiable), XOR past 8k bytes or with no known prefix/space
 mode, ascii85/base85/ROT47 tokens past 4096 chars or all-blob-
 charset. This does not claim the project is vulnerability-free.
+
+Round-15 hardening (191 tests, 2027-01-01) is redeployed —
+the live demo runs round-15 (acceptance 11/11). Fixes:
+prose-mixed nesting peel (each base64 layer wrapping prose
+around the inner blob leaked past the candidate cap; peeling
+now continues through prose layers down to 100k, and scan
+peels oversize blobs before the expensive whole-text passes),
+grouped-run chunk merging (a grouped secret straddling the
+250001-group regex chunk boundary leaked head/tail; adjacent
+chunks of one run merge before windowing), bracket-wrapped
+labels ("(password): …", "[secret] …", "(api key) …",
+【密码】: … leaked whole), Cherokee (visual) / Deseret
+(phonetic) / Armenian (transliteration) lookalike folding
+plus combining marks of any class wedged against ASCII
+letters (Devanagari visarga in "sःk-…" split the prefix;
+benign multilingual text stays byte-for-byte intact),
+ascii85/base85/ROT47 wide-token cap 4096 -> 65536 with
+raw-text wide-token verification before decode layers can
+corrupt the token (the escape pass ate "\_" in a ROT47
+token), XOR cap 8192 -> 262144 with printable-rate key
+derivation (printable-key mask intersection; the modal byte
+is not always space) covering pure secret bodies with no
+known prefix and no spaces, Mock search redaction caching
+(cache hits do not count against the verified bound, so
+10001 identical raw-only candidates no longer hide a later
+genuine hit), AuditLog concurrent rotation (directory flock
+serializes rotate+tail+append across instances; two
+instances at small max_bytes crashed record() with
+FileNotFoundError), and summarize sentence/pair scan caching
+(1.95M benign repeated-sentence document ~22s -> ~2.7s,
+same summary). Local suite: 191 tests, all passing,
+including benign controls (benign hex/digest, benign long
+wide tokens, benign multilingual text, IPv6 literals,
+dash/A runs). Residuals: bare unmarked split with no join
+operator or markers (indistinguishable from ordinary token
+pairs; no heuristic applied rather than risk benign false
+positives), Mock search hit after 10000 distinct raw-only
+candidates or 2M distinct verified chars, audit history
+older than one archive generation dropped (archive
+head-truncation unverifiable; multi-generation archive not
+done), ascii85/base85/ROT47 tokens past 65536 chars or
+all-blob-charset, XOR past 262144 bytes, XOR of a
+token-shaped body whose ciphertext is itself token-shaped
+ASCII, and grouped XOR pure bodies. This does not claim
+the project is vulnerability-free.

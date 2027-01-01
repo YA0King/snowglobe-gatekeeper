@@ -572,16 +572,32 @@ class MockBoxClient:
         # bound is now 10000 candidates AND 2M verified chars
         # (was a flat 2000 candidates, so 2001 tiny raw-only
         # matches hid a later genuine hit; the char budget is
-        # what bounds redact() cost on large files). Remaining
-        # bounds: 100k files / 20M chars prefiltered; a genuine
-        # hit after 10000 raw-only candidates or 2M verified
-        # chars can still be missed.
+        # what bounds redact() cost on large files). Round 15:
+        # redacted candidate text is cached per search and a
+        # cache hit does not count against the verified bound,
+        # so a flood of identical raw-only candidates (10001
+        # copies of the same file) no longer hides a later
+        # genuine hit — verifying the same text again costs
+        # nothing and proves nothing new. Remaining bounds:
+        # 100k files / 20M chars prefiltered; a genuine hit
+        # after 10000 distinct raw-only candidates or 2M
+        # distinct verified chars can still be missed.
         chunks = [c for c in q.split(" ") if c] or [q]
 
         def candidate(field: str) -> bool:
             lowered = field.casefold()
             return all(c in lowered for c in chunks) or \
                 bool(self._DECODE_TRIGGER.search(field))
+
+        redact_cache: dict[str, str] = {}
+
+        def redacted(field: str) -> str:
+            cached = redact_cache.get(field)
+            if cached is None:
+                cached = _strip_markers(redact(field)).casefold()
+                if len(redact_cache) < 20_000:
+                    redact_cache[field] = cached
+            return cached
 
         hits = []
         scanned_files = scanned_chars = verified = 0
@@ -600,12 +616,18 @@ class MockBoxClient:
                     continue
             scanned_chars += len(text)
             name = fid if "." in fid else f"{fid}.txt"
-            if not (candidate(name) or candidate(text)):
+            name_candidate = candidate(name)
+            text_candidate = candidate(text)
+            if not (name_candidate or text_candidate):
                 continue
-            verified += 1
-            verified_chars += len(name) + len(text)
-            if q in _strip_markers(redact(name)).casefold() or \
-                    q in _strip_markers(redact(text)).casefold():
+            if text_candidate and text not in redact_cache:
+                verified += 1
+                verified_chars += len(name) + len(text)
+            # A non-candidate field cannot contain q after
+            # redaction (the prefilter argument above), so only
+            # candidate fields pay redact().
+            if (name_candidate and q in redacted(name)) or \
+                    (text_candidate and q in redacted(text)):
                 hits.append({"type": "file", "id": fid,
                              "name": name, "size": len(text)})
         return hits
