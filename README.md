@@ -497,10 +497,17 @@ runic/ogham transliteration, and JSON codepoint arrays
 (including pretty-printed), each decode-verified with benign
 controls; audit-chain tamper forms (archive deleted, entries
 reordered/duplicated) were already caught and are now pinned
-by regression tests. Local suite: 209 of 210 tests passing —
-the one failure is the round-5 benign blob-field performance
-guard (87KB of random tokens, redact+scan cold ~6.2s against
-its 5.0s bound; detection was not weakened to meet it).
+by regression tests. Local suite: 210 of 210 tests passing.
+A follow-up performance pass (necessary-condition gates in
+front of the secret/injection pattern scans and the numeric
+text forms, DFA present-set scanning, and cheaper decode
+plausibility counts; no threshold relaxed and no detection
+path skipped) brings the round-5 benign blob-field guard
+(87KB of random tokens) to ~2.2s cold wall time for
+redact+scan in a fresh process, against its 5.0s bound.
+That performance pass is redeployed — the live demo runs it
+and was re-verified (box-connector, 9 hints, no safe_text,
+send_email refused, chain_valid=true).
 Residuals: bare unmarked split across fields, short plaintext
 under a near-equal-length repeating XOR key, audit current-log
 tail truncation without an external anchor, bare xxencode,
