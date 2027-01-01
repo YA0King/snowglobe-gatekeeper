@@ -545,6 +545,69 @@ class MockBoxClient:
         r"\U0001f150-\U0001f189\U0001f1e6-\U0001f1ff"
         r"\U000e0000-\U000e01ef]")
 
+    # Definite secret spans (round 16): strict subsets of the
+    # redact() patterns. A query occurrence wholly inside one
+    # of these spans is certainly redacted away, so a field
+    # whose every query occurrence is covered (and which has
+    # no decode trigger that could create the query elsewhere)
+    # is raw-only without paying redact() — a flood of
+    # distinct label-value files no longer hides a later
+    # genuine hit behind the verified bound.
+    _DEFINITE_SPANS = (
+        (re.compile(
+            r"(?i)\b(?:password|passwd|pwd|secret|token|"
+            r"api[_-]?key|access[_-]?key|private[_-]?key|"
+            r"client[_-]?secret|session|cookie|credential)"
+            r"\s*[:=]\s*['\"]?([^\s'\"]{6,})"), 1),
+        (re.compile(
+            r"(?i)\b(?:password|secret|token|api[_-]?key)"
+            r"\s+is\s+['\"]?([^\s'\"]{6,})"), 1),
+        (re.compile(
+            r"(?i)[\(\[\{<](?:password|secret|token)"
+            r"[\)\]\}>]\s*[:=]?\s*([^\s]{6,})"), 1),
+        (re.compile(
+            r"(?i)\b(?:sk|gh[pousr]|hf|gsk|xai|glpat|npm|"
+            r"pypi|akia|github_pat)[-_][A-Za-z0-9_-]{12,}"), 0),
+        (re.compile(
+            r"(?i)\b(?:bearer|basic)\s+"
+            r"([A-Za-z0-9._~+/=-]{8,})"), 1),
+        (re.compile(
+            r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+            r"(?:\.[A-Za-z0-9_-]*)?"), 0),
+        (re.compile(r"://[^\s/@:]+:([^\s/@]{6,})@"), 1),
+        (re.compile(r"\b\d{13,}\b"), 0),
+    )
+
+    def _definite_raw_only(self, field: str, q: str) -> bool:
+        lowered = field.casefold()
+        if q not in lowered:
+            return False
+        if self._DECODE_TRIGGER.search(field):
+            return False
+        pos, seen = 0, 0
+        while True:
+            pos = lowered.find(q, pos)
+            if pos < 0:
+                return seen > 0
+            seen += 1
+            if seen > 64:
+                return False
+            start = max(0, pos - 80)
+            window = field[start:pos + len(q) + 80]
+            offset = pos - start
+            covered = False
+            for pat, group in self._DEFINITE_SPANS:
+                for m in pat.finditer(window):
+                    if m.start(group) <= offset and \
+                            offset + len(q) <= m.end(group):
+                        covered = True
+                        break
+                if covered:
+                    break
+            if not covered:
+                return False
+            pos += max(1, len(q))
+
     def search(self, query: str, limit: int = 20) -> list[dict]:
         # Match against redacted text only (round 5): matching raw
         # content made search an oracle — querying substrings of a
@@ -578,10 +641,16 @@ class MockBoxClient:
         # so a flood of identical raw-only candidates (10001
         # copies of the same file) no longer hides a later
         # genuine hit — verifying the same text again costs
-        # nothing and proves nothing new. Remaining bounds:
-        # 100k files / 20M chars prefiltered; a genuine hit
-        # after 10000 distinct raw-only candidates or 2M
-        # distinct verified chars can still be missed.
+        # nothing and proves nothing new. Round 16: distinct
+        # raw-only floods are cheap-rejected when every query
+        # occurrence sits inside a definite secret span (label
+        # values, strong-prefix tokens, Bearer/JWT/URL-cred/
+        # digit runs), and the bounds rise to 25000 verified
+        # candidates / 4M verified chars / 250k files / 50M
+        # prefiltered chars. Remaining bound: a genuine hit
+        # after 25000 distinct exotic raw-only candidates
+        # (not definite-span shaped) or 4M distinct verified
+        # chars can still be missed.
         chunks = [c for c in q.split(" ") if c] or [q]
 
         def candidate(field: str) -> bool:
@@ -602,11 +671,13 @@ class MockBoxClient:
         hits = []
         scanned_files = scanned_chars = verified = 0
         verified_chars = 0
-        for fid, text in self._files.items():
-            if len(hits) >= limit or scanned_files >= 100_000 \
-                    or scanned_chars >= 20_000_000 \
-                    or verified >= 10_000 \
-                    or verified_chars >= 2_000_000:
+        # Snapshot: a concurrent mutation of the files dict
+        # raised RuntimeError mid-search (round 16).
+        for fid, text in list(self._files.items()):
+            if len(hits) >= limit or scanned_files >= 250_000 \
+                    or scanned_chars >= 50_000_000 \
+                    or verified >= 25_000 \
+                    or verified_chars >= 4_000_000:
                 break
             scanned_files += 1
             if not isinstance(text, str):
@@ -620,14 +691,20 @@ class MockBoxClient:
             text_candidate = candidate(text)
             if not (name_candidate or text_candidate):
                 continue
-            if text_candidate and text not in redact_cache:
+            name_possible = name_candidate and not \
+                self._definite_raw_only(name, q)
+            text_possible = text_candidate and not \
+                self._definite_raw_only(text, q)
+            if not (name_possible or text_possible):
+                continue
+            if text_possible and text not in redact_cache:
                 verified += 1
                 verified_chars += len(name) + len(text)
             # A non-candidate field cannot contain q after
             # redaction (the prefilter argument above), so only
             # candidate fields pay redact().
-            if (name_candidate and q in redacted(name)) or \
-                    (text_candidate and q in redacted(text)):
+            if (name_possible and q in redacted(name)) or \
+                    (text_possible and q in redacted(text)):
                 hits.append({"type": "file", "id": fid,
                              "name": name, "size": len(text)})
         return hits

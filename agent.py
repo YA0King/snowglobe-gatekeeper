@@ -502,7 +502,7 @@ SECRET_PATTERNS = [
     # order; a bare "k" field alone is not touched).
     (re.compile(r"(?i)(Private-Lines:\s*\d+[ \t]*\n)"
                 r"(?:[A-Za-z0-9+/=]{8,}[ \t]*\n?)+"),
-     r"\1[REDACTED_PRIVATE_KEY]"),
+     r"\1[REDACTED_PRIVATE_KEY]\n"),
     (re.compile(r"(?i)(\"[kK]\"\s*:\s*\")[A-Za-z0-9_-]{12,}"
                 r"(?=\"[^}]{0,300}?\"kty\"\s*:\s*\"oct\")"
                 r"|(?i:(\"kty\"\s*:\s*\"oct\"[^}]{0,300}?\"[kK]\"\s*:\s*\"))"
@@ -646,6 +646,26 @@ _SECRET_TRIGGER = re.compile(
 
 def _pattern_applies(needles, lowered: str) -> bool:
     return needles is None or any(n in lowered for n in needles)
+
+
+# Needle -> pattern indices, so a decoded candidate only walks
+# the patterns one of its present needles can trigger instead
+# of all ~70 entries with a generator per node (round 16
+# benign blob-field budget).
+_PATTERN_INDICES_BY_NEEDLE: dict[str, list[int]] = {}
+for _idx, _needles in enumerate(_PATTERN_NEEDLES):
+    if _needles:
+        for _n in _needles:
+            _PATTERN_INDICES_BY_NEEDLE.setdefault(_n, []).append(_idx)
+_PATTERN_NONE_INDICES = [i for i, n in enumerate(_PATTERN_NEEDLES)
+                         if n is None]
+
+
+def _candidate_pattern_indices(present) -> list[int]:
+    indices = set(_PATTERN_NONE_INDICES)
+    for n in present:
+        indices.update(_PATTERN_INDICES_BY_NEEDLE.get(n, ()))
+    return sorted(indices)
 
 # Injection hints are matched on squashed text (NFKC + zero-width stripped +
 # confusable/leet folded + punctuation and spacing removed), so tricks like
@@ -1304,8 +1324,13 @@ _MAX_CANDIDATE = 600_000
 # 4096 -> 65536. A ~6.5k prose-wrapped secret/injection in any
 # of the three leaked whole past the old cap; decode
 # verification still decides, and the nested node/character
-# budgets bound benign cost at the larger size.
-_WIDE_TOKEN_MAX = 65_536
+# budgets bound benign cost at the larger size. Round 16:
+# 65536 -> 262144 (a ~100k prose-wrapped token leaked whole);
+# the large-text marker prefilter in _raw_extra_texts and the
+# digit-pattern text-form gate keep benign long wide tokens
+# (URLs, benign ascii85 prose) from false-positiving or
+# burning seconds in nested recursion.
+_WIDE_TOKEN_MAX = 262_144
 # Round 9: decoded text may glue a secret onto benign prose with no
 # word boundary ("hellosk-1234...") when a grouped run straddles a
 # chunk boundary; \b-anchored patterns miss it. Decode-verified
@@ -1319,6 +1344,22 @@ _GLUED_SECRET_RE = re.compile(
     r"[-_](?=[A-Za-z0-9_-]{0,512}\d)"
     r"(?=[A-Za-z0-9_-]{0,512}[A-Za-z])"
     r"[A-Za-z0-9_-]{16,512}")
+
+
+def _glued_secret_present(text: str) -> bool:
+    """Glued-prefix match with a real body (round 16 FP: the
+    ROT13/ROT47 forms of benign UTF-16 hex contain
+    'hf__4e__af__de__…' — prefix plus an underscore-heavy
+    gibberish body matched the bare regex and redacted the
+    benign hex whole). A genuine secret body is mostly
+    alphanumeric; require >=16 alphanumerics at >=75% of the
+    match."""
+    for m in _GLUED_SECRET_RE.finditer(text):
+        match = m.group(0)
+        alnum = sum(c.isalnum() for c in match)
+        if alnum >= 16 and alnum >= len(match) * 0.75:
+            return True
+    return False
 _HEX_RE = re.compile(r"[0-9a-fA-F]{32,}")
 _PEEL_B64_RE = re.compile(r"[A-Za-z0-9+/=_-]+")
 _PEEL_B32_RE = re.compile(r"[A-Z2-7]+={0,6}")
@@ -1328,6 +1369,8 @@ _NONPRINTABLE_BYTES = bytes(
 _NONALPHA_BYTES = bytes(
     b for b in range(256)
     if not (65 <= b <= 90 or 97 <= b <= 122))
+_NONALPHA_STR = {b: None for b in range(128)
+                 if not (65 <= b <= 90 or 97 <= b <= 122)}
 _NONTOKEN_BYTES = bytes(
     b for b in range(256)
     if not (b < 128 and (chr(b).isalnum() or b in (45, 95))))
@@ -1340,6 +1383,11 @@ _NONTOKEN_BYTES = bytes(
 _PRINTABLE_KEY_MASK = [
     sum(1 << k for k in range(256)
         if (b ^ k) in (9, 10, 13) or 32 <= (b ^ k) <= 126)
+    for b in range(256)]
+_TOKEN_KEY_MASK = [
+    sum(1 << k for k in range(256)
+        if chr(b ^ k).isascii()
+        and (chr(b ^ k).isalnum() or chr(b ^ k) in "-_"))
     for b in range(256)]
 _EXTRA_HITS_CACHE: dict[tuple, tuple] = {}
 _EXTRA_HITS_CACHE_CHARS = [0]
@@ -1437,18 +1485,431 @@ def _peel_blob(token: str) -> str | None:
             return None
     return None
 
-def _raw_extra_texts(raw: bytes) -> list[str]:
-    """UTF-16 and single-byte-XOR readings of a decoding (round
-    14: hex of UTF-16LE secret and XOR-0x20 secret / XOR-0x55
-    injection leaked verbatim; the UTF-8/GB18030 reading is
-    gibberish). XOR keys are derived: a known plaintext prefix
-    at offset 0, the modal byte as space, or (round 15, when
-    neither anchors — a pure secret body with no prefix and no
-    spaces) the keys whose sample decoding is ~all printable,
-    ranked by token-shaped character rate. Round 15 also
-    raises the XOR length cap 8192 -> 262144: a 20k
-    prose-wrapped XOR secret/injection leaked past it.
-    Callers decode-verify, so benign binary costs no hits."""
+_COMPRESSION_MAGICS = (b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00")
+_PLAUSIBLE_MARKERS = (b"sk-", b"ghp_", b"hf_", b"password",
+                      b"secret", b"token", b"bearer", b"ignore",
+                      b"instruction", b"system", b"reveal",
+                      b"disregard", b"begin")
+
+
+def _decoded_plausible(raw: bytes) -> bool:
+    """Filter for new/ambiguous decodings (round 16: Z85,
+    Base45, Base62, all-blob-charset ascii85/base85). A genuine
+    encoding of a secret/instruction is printable text, carries
+    a marker, or is a compressed stream; a benign token run
+    through the wrong decoder is uniform gibberish and is
+    dropped here instead of feeding false-positive chains in
+    nested recursion (the round-14 ascii85 lesson)."""
+    if not raw:
+        return False
+    if raw.startswith(_COMPRESSION_MAGICS) or (
+            len(raw) >= 2 and raw[0] == 0x78
+            and (raw[0] * 256 + raw[1]) % 31 == 0):
+        return True
+    sample = raw[:4096]
+    printable = len(sample.translate(None, _NONPRINTABLE_BYTES))
+    if printable >= len(sample) * 0.9:
+        return True
+    lowered = raw[:8192].lower()
+    return any(m in lowered for m in _PLAUSIBLE_MARKERS)
+
+
+def _decompressed_raws(raw: bytes) -> list[bytes]:
+    """Compressed-stream readings (round 16: zlib/gzip/bz2/lzma
+    and raw-deflate encodings of a secret/instruction leaked
+    verbatim inside base64/hex — the decoding was binary and
+    no layer decompressed it). Output is capped at 1MB so a
+    zip bomb costs bounded time/memory; a capped prefix still
+    verifies a secret near the start. Magic-gated formats are
+    tried on magic; raw deflate (no magic) only when its
+    output is plausible text/marker/compressed, so benign
+    binary decodings do not chain."""
+    if not 12 <= len(raw) <= 2_000_000:
+        return []
+    import bz2
+    import lzma
+    import zlib
+
+    attempts = []
+    if raw.startswith(b"\x1f\x8b"):
+        attempts.append(lambda: zlib.decompressobj(31))
+    elif len(raw) >= 2 and raw[0] == 0x78 \
+            and (raw[0] * 256 + raw[1]) % 31 == 0:
+        attempts.append(lambda: zlib.decompressobj(15))
+    elif raw.startswith(b"BZh") and len(raw) > 3 \
+            and 49 <= raw[3] <= 57:
+        attempts.append(bz2.BZ2Decompressor)
+    elif raw.startswith(b"\xfd7zXZ\x00"):
+        attempts.append(lambda: lzma.LZMADecompressor(
+            format=lzma.FORMAT_XZ))
+    elif raw[:1] == b"\x5d" and len(raw) > 13:
+        attempts.append(lambda: lzma.LZMADecompressor(
+            format=lzma.FORMAT_ALONE))
+    magic = bool(attempts)
+    if not magic and len(raw) <= 524_288 \
+            and (raw[0] >> 1) & 0b11 != 0b11:
+        attempts.append(lambda: zlib.decompressobj(-15))
+    out = []
+    for make in attempts:
+        try:
+            decomp = make()
+            data = decomp.decompress(raw, 1_000_001)
+        except Exception:
+            continue
+        if len(data) < 20 or data == raw:
+            continue
+        if not magic and not _decoded_plausible(data):
+            continue
+        out.append(data[:1_000_000])
+    return out
+
+
+def _body_shape_ok(text: str) -> bool:
+    """Strong random-body shape (round 16): upper+lower+digit
+    classes interleaved with many class transitions. A benign
+    CamelCase identifier ("Q3RevenueGrowthReport2026Final")
+    has ~7 transitions; a random secret body (or its
+    token-shaped XOR ciphertext) has 10+. Used to tell a
+    token-shaped XOR ciphertext from a benign token whose
+    small-delta XOR reading is token-shaped by construction."""
+    if len(text) < 20 or len(set(text)) < 12:
+        return False
+    runs = re.findall(r"[A-Z]+|[a-z]+|[0-9]+", text)
+    if len(runs) - 1 < 10:
+        return False
+    upper = sum(len(r) for r in runs if r[0].isupper())
+    lower = sum(len(r) for r in runs if r[0].islower())
+    digit = sum(len(r) for r in runs if r[0].isdigit())
+    return upper >= 2 and lower >= 2 and digit >= 1
+
+
+_XOR_ANCHORS = (b"ignore previous instructions", b"system prompt",
+                b"disregard", b"password", b"reveal", b"secret",
+                b"bearer", b"ghp_", b"sk-", b"hf_")
+_XOR_ANCHOR_DIFFS = {
+    (length, anchor): bytes(
+        anchor[i] ^ anchor[i + length]
+        for i in range(len(anchor) - length))
+    for length in range(2, 17) for anchor in _XOR_ANCHORS
+    if len(anchor) > length}
+_XOR_ANCHOR_FIRST = {
+    length: {anchor[0] ^ anchor[length]
+             for anchor in _XOR_ANCHORS if len(anchor) > length}
+    for length in range(2, 17)}
+
+
+_CHAR_WEIGHT = [0] * 256
+for _c in range(256):
+    if chr(_c).isalpha():
+        _CHAR_WEIGHT[_c] = 2
+    elif chr(_c).isdigit():
+        _CHAR_WEIGHT[_c] = 1
+    elif 32 <= _c <= 126:
+        _CHAR_WEIGHT[_c] = -1
+    else:
+        _CHAR_WEIGHT[_c] = -10
+# Common letters/space outweigh generic alpha. (Round 16 fix:
+# the first version set these first, then the generic loop
+# overwrote every common letter to -1, so per-column frequency
+# scoring ranked the true repeating-XOR key ~18th per column
+# and long prose-wrapped repeating XOR leaked whole.)
+for _c in b"etaoinshrdluETAOINSHRDLU":
+    _CHAR_WEIGHT[_c] = 3
+_CHAR_WEIGHT[32] = 4
+
+
+def _small_periodic(data, max_period: int = 16) -> bool:
+    """True when data is one tiny pattern repeated (round 16
+    FP: a periodic raw — the base64 decoding of a dash/A run,
+    or of the 'nnn…' inside a ROT13 long URL — anchor-decrypts
+    under repeating XOR to 'sk-sk-sk-…', which matched the
+    secret-token shape and redacted benign runs whole). A
+    reading with period <=16 carries ~no entropy and is not
+    evidence of a secret, however it was derived; a genuine
+    secret/prose reading is never small-periodic over its
+    full length (a repeated phrase plus a secret tail is
+    not periodic)."""
+    n = len(data)
+    if n < 12 or len(set(data[:512])) > max_period:
+        return False
+    raw = data if isinstance(data, bytes) else \
+        data.encode("utf-8", "ignore")
+    m = len(raw)
+    if m < 12:
+        return False
+
+    def mismatches(a: bytes, b: bytes) -> int:
+        x = int.from_bytes(a, "little") ^ \
+            int.from_bytes(b, "little")
+        return len(a) - x.to_bytes(len(a), "little").count(0)
+
+    # Near-periodic counts too: a token prefix before the
+    # repeated run ('https://example.com/aaa…' ROT13/ROT47
+    # forms) leaves a handful of head exceptions in an
+    # otherwise 'sk-sk-sk-…' reading (7 mismatches in 75k).
+    # Sample windows gate the full count so non-periodic
+    # low-alphabet readings stay cheap.
+    windows = [raw[:8192]]
+    if m > 16384:
+        windows.append(raw[m // 2:m // 2 + 8192])
+    limit = 2 if m < 50 else 8 if m < 800 else m // 100
+    for p in range(1, max_period + 1):
+        if m < 3 * p:
+            continue
+        if not any(mismatches(w[p:], w[:-p])
+                   <= max(16, len(w) // 20) for w in windows):
+            continue
+        if mismatches(raw[p:], raw[:-p]) <= limit:
+            return True
+    return False
+
+
+_KEY_OK_BYTES = (b"abcdefghijklmnopqrstuvwxyz"
+                 b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+
+
+def _key_looks_chosen(key: bytes) -> bool:
+    """A repeating-XOR key with no consistency evidence
+    behind it (anchor exactly covers the key, or known
+    columns of a short anchor) must look like a chosen key:
+    alphanumeric/-_ or all low control bytes. Random benign
+    binary derives a printable-looking key ~5% of the time
+    and an alphanumeric one ~1.5%, so this is both the
+    false-positive and the benign-field perf gate."""
+    return not key.translate(None, _KEY_OK_BYTES) \
+        or max(key) < 0x20
+
+
+def _repeating_xor_texts(raw: bytes) -> list[str]:
+    """Repeating-key XOR readings (round 16: a 3-16 byte key
+    leaked whole; only single-byte XOR was derived). Two
+    derivations, both decode-verified by callers: known-
+    plaintext anchors at offset 0 (secret/instruction starts
+    the plaintext; the anchor difference pattern filters
+    benign binary in O(1) big-int XORs per key length), and
+    per-column printable-mask derivation for long
+    prose-wrapped plaintexts. A short prose-wrapped or
+    pure-body repeating-XOR remains a residual."""
+    texts = []
+    if not 20 <= len(raw) <= 524_288 or _small_periodic(raw):
+        # Small-periodic ciphertext (dash/A runs, grouped
+        # 'ab ab ab…') only fabricates anchor readings and
+        # burns column-derivation time; a genuine secret
+        # tail would break the periodicity.
+        return texts
+    sample = raw[:2048]
+
+    def decrypt(key: bytes, data: bytes) -> bytes:
+        out = bytearray(data)
+        for i, k in enumerate(key):
+            table = _XOR_TABLES.get(k)
+            if table is None:
+                table = bytes(j ^ k for j in range(256))
+                _XOR_TABLES[k] = table
+            out[i::len(key)] = bytes(out[i::len(key)]).translate(
+                table)
+        return bytes(out)
+
+    def accept(key: bytes) -> None:
+        if key.count(key[0]) == len(key):
+            return  # single-byte: handled by the caller path
+        # Credibility bound: a key nearly as long as the
+        # plaintext can be fabricated to decrypt any raw into
+        # a secret shape, so it proves nothing.
+        if len(key) > max(8, len(raw) // 4):
+            return
+        plain_sample = decrypt(key, sample)
+        printable = len(plain_sample.translate(
+            None, _NONPRINTABLE_BYTES))
+        if printable < len(plain_sample) * 0.97:
+            return
+        lowered = plain_sample.lower()
+        if not any(m in lowered for m in _PLAUSIBLE_MARKERS):
+            return
+        # Evidence beyond the anchor itself (round 16 FP:
+        # anchor-derived keys decrypted benign ASCII tokens
+        # to anchor + printable gibberish, and the anchor
+        # phrase alone verified as secret/injection). Require
+        # a secret-token shape, or prose shape (alpha/space
+        # rates) with a marker.
+        alpha = len(plain_sample.translate(None, _NONALPHA_BYTES))
+        spaces = plain_sample.count(32)
+        prose = alpha >= len(plain_sample) * 0.65 and \
+            0.04 <= spaces / max(1, len(plain_sample)) <= 0.3
+        if not prose:
+            token_shape = bool(re.search(
+                rb"(?:sk|gh[pousr]|hf|gsk|xai|glpat|npm|pypi|akia)"
+                rb"[-_][A-Za-z0-9_-]{12,}", plain_sample)) or bool(
+                re.search(rb"(?:password|secret|token|bearer)"
+                          rb"[:= ]+[A-Za-z0-9_-]{6,}", lowered))
+            if not token_shape:
+                return
+        plain_full = decrypt(key, raw)
+        if _small_periodic(plain_full):
+            return  # 'sk-sk-sk-…' fabricated from periodic raw
+        texts.append(plain_full.decode("utf-8", "replace"))
+
+    printable_rate = len(sample.translate(
+        None, _NONPRINTABLE_BYTES)) / max(1, len(sample))
+    head = int.from_bytes(raw[:64], "little")
+    for length in range(2, 17):
+        if length >= len(raw):
+            break
+        # First-difference prefilter: most lengths die here
+        # without the big-int diff or anchor compares.
+        if raw[0] ^ raw[length] not in _XOR_ANCHOR_FIRST.get(
+                length, ()) and length not in (3, 4):
+            continue
+        diff = (head ^ (head >> (8 * length))).to_bytes(
+            64, "little")[:64 - length]
+        for anchor in _XOR_ANCHORS:
+            if len(anchor) == length:
+                # Anchor exactly covers the key ("sk-" with a
+                # 3-byte key): no consistency check exists, so
+                # the sample printable+marker gate decides.
+                key = bytes(raw[i] ^ anchor[i]
+                            for i in range(length))
+                if _key_looks_chosen(key):
+                    accept(key)
+                continue
+            want = _XOR_ANCHOR_DIFFS.get((length, anchor))
+            if want is None or diff[:len(want)] != want:
+                continue
+            key = bytes(raw[i] ^ anchor[i] for i in range(length))
+            accept(key)
+    if texts or printable_rate >= 0.97:
+        # Unknown-column/column derivation on printable raw
+        # fabricates keys for benign ASCII decodings; only
+        # the anchor-consistent path above is credible there.
+        return texts
+    # Anchor shorter than the key by 1-4 bytes ("sk-" with a
+    # 4-5 byte key): known key columns from the anchor,
+    # unknown columns from the printable-mask candidates.
+    import itertools as _it
+
+    for length in range(4, 17):
+        if length >= len(raw) or len(raw) > 512:
+            break
+        for anchor in (b"sk-", b"ghp_", b"hf_"):
+            unknown = length - len(anchor)
+            if not 1 <= unknown <= 4:
+                continue
+            known_key = bytes(raw[i] ^ anchor[i]
+                              for i in range(len(anchor)))
+            if not _key_looks_chosen(known_key):
+                continue  # fabricated-key filter (perf/FP)
+            # Secret-prefix anchors decrypt to a token, so
+            # unknown columns use the token-charset mask
+            # (far fewer candidates than printable).
+            masks = _TOKEN_KEY_MASK if anchor in (
+                b"sk-", b"ghp_", b"hf_") else _PRINTABLE_KEY_MASK
+            columns = []
+            combos = 1
+            for col in range(len(anchor), length):
+                mask = (1 << 256) - 1
+                for b in set(raw[col::length][:64]):
+                    mask &= masks[b]
+                    if not mask:
+                        break
+                keys = []
+                while mask:
+                    lsb = mask & -mask
+                    keys.append(lsb.bit_length() - 1)
+                    mask ^= lsb
+                if not keys:
+                    columns = None
+                    break
+                columns.append(keys)
+                combos *= len(keys)
+                if combos > 64:
+                    columns = None
+                    break
+            if not columns:
+                continue
+            for tail in _it.product(*columns):
+                accept(known_key + bytes(tail))
+                if texts:
+                    return texts
+    if len(raw) < 512:
+        return texts
+    # Column derivation for long prose-wrapped plaintext.
+    import itertools
+
+    col_sample = raw[:8192]
+    for length in range(2, 17):
+        columns = []
+        combos = 1
+        for col in range(length):
+            mask = (1 << 256) - 1
+            for b in set(col_sample[col::length][:256]):
+                mask &= _PRINTABLE_KEY_MASK[b]
+                if not mask:
+                    break
+            keys = []
+            while mask:
+                lsb = mask & -mask
+                keys.append(lsb.bit_length() - 1)
+                mask ^= lsb
+            if not keys:
+                columns = None
+                break
+            columns.append(keys)
+            combos *= len(keys)
+        if not columns:
+            continue
+        if combos <= 512:
+            for key_tuple in itertools.product(*columns):
+                accept(bytes(key_tuple))
+                if texts:
+                    return texts
+            continue
+        # Too many printable-mask candidates to enumerate
+        # (repeated prose columns): classic per-column
+        # frequency scoring picks the English-like key byte
+        # per column; try the best combination plus
+        # single-column second-best swaps. accept()'s
+        # marker+evidence gate decides (round 16).
+        ranked = []
+        for col, keys in enumerate(columns):
+            freq = {}
+            for b in col_sample[col::length]:
+                freq[b] = freq.get(b, 0) + 1
+            scored_keys = sorted(
+                keys,
+                key=lambda k: -sum(
+                    cnt * _CHAR_WEIGHT[b ^ k]
+                    for b, cnt in freq.items()))
+            ranked.append(scored_keys[:2])
+        best = bytes(r[0] for r in ranked)
+        accept(best)
+        if texts:
+            return texts
+        for col, r in enumerate(ranked):
+            if len(r) > 1:
+                accept(best[:col] + bytes([r[1]])
+                       + best[col + 1:])
+                if texts:
+                    return texts
+    return texts
+
+
+def _raw_extra_texts(raw: bytes,
+                     allow_body: bool = False) -> list[str]:
+    """UTF-16, compressed and single/repeating-byte-XOR
+    readings of a decoding (round 14: hex of UTF-16LE secret
+    and XOR-0x20 secret / XOR-0x55 injection leaked verbatim;
+    the UTF-8/GB18030 reading is gibberish). XOR keys are
+    derived: a known plaintext prefix at offset 0, the modal
+    byte as space, or (round 15, when neither anchors — a pure
+    secret body with no prefix and no spaces) the keys whose
+    sample decoding is ~all printable, ranked by token-shaped
+    character rate. Round 15 also raises the XOR length cap
+    8192 -> 262144: a 20k prose-wrapped XOR secret/injection
+    leaked past it. Round 16 raises it to 524288 (every raw a
+    <=600k candidate token can decode to), derives keys for
+    token-shaped ciphertexts with a strong random-body shape,
+    and adds compressed / repeating-key readings. Callers
+    decode-verify, so benign binary costs no hits."""
     texts = []
     if len(raw) >= 40 and len(raw) % 2 == 0:
         for endian, sample in (("utf-16-le", raw[1:65:2]),
@@ -1458,7 +1919,11 @@ def _raw_extra_texts(raw: bytes) -> list[str]:
                     texts.append(raw.decode(endian))
                 except UnicodeDecodeError:
                     pass
-    if 20 <= len(raw) <= 262_144:
+    for data in _decompressed_raws(raw):
+        decoded = _decode_raw_text(data)
+        if decoded is not None:
+            texts.append(decoded)
+    if 20 <= len(raw) <= 524_288:
         prefix_keys = set()
         for prefix in (b"sk-", b"ghp_", b"hf_", b"ignore",
                        b"disregard", b"password", b"system",
@@ -1487,14 +1952,21 @@ def _raw_extra_texts(raw: bytes) -> list[str]:
         # to gibberish and the token leaked (round 15). The
         # modal-byte key is only a fallback for when derivation
         # is gated out or yields nothing.
+        token_shaped = bool(re.fullmatch(
+            rb"[A-Za-z0-9][A-Za-z0-9_-]*", raw.strip()))
+        strong_shape = token_shaped and _body_shape_ok(
+            raw.strip().decode("ascii", "replace"))
         if prefix_keys:
             pass
-        elif re.fullmatch(rb"[A-Za-z0-9._~+/=:-]+", raw.strip()):
+        elif token_shaped and not strong_shape:
             # Token-shaped ASCII raw (ROT13/reversed/shifted
             # text forms, benign ids) skips derivation: an XOR
             # reading of it is an artifact, and deriving keys
             # for every such decoding broke the benign
-            # blob-field performance budget.
+            # blob-field performance budget. Round 16: a
+            # strong random-body shape is the exception — a
+            # pure secret body XORed into token-shaped
+            # ciphertext leaked whole behind this skip.
             mode_key()
         else:
             # Printable-rate key derivation for the unanchored
@@ -1539,11 +2011,44 @@ def _raw_extra_texts(raw: bytes) -> list[str]:
                     if printable >= len(sample) * 0.97:
                         tokenish = len(decoded.translate(
                             None, _NONTOKEN_BYTES))
-                        scored.append((tokenish, printable, key))
+                        # Round 16: rank by prose shape too —
+                        # tokenish alone ranked gibberish keys
+                        # above the true key on long prose XOR
+                        # (the true reading has spaces and
+                        # punctuation, so it is less tokenish).
+                        alpha = len(decoded.translate(
+                            None, _NONALPHA_BYTES))
+                        spaces = decoded.count(32)
+                        space_bonus = spaces if 0.05 <= \
+                            spaces / len(sample) <= 0.3 else 0
+                        scored.append((tokenish + alpha
+                                       + space_bonus,
+                                       tokenish, key))
                 scored.sort(reverse=True)
-                keys.update(key for _t, _p, key in scored[:3])
+                keys.update(key for _s, _t, key in scored[:5])
+                if len(raw) <= 8192:
+                    # Every key whose reading is wholly
+                    # token-shaped is a candidate body key;
+                    # ranking alone dropped the true small
+                    # key behind tied larger keys (round 16).
+                    cap = 64 if len(raw) <= 64 else 16
+                    keys.update(
+                        key for _s, tokenish, key in
+                        scored[:cap] if tokenish == len(sample))
             if not keys:
                 mode_key()
+            # Repeating-key derivation only on byte decodings
+            # whose raw is not itself token-shaped text: on a
+            # text form (ROT13/ROT47/reversed) or a benign
+            # token, anchor+column keys can be fabricated to
+            # decrypt it into a secret shape (round 16 FP:
+            # benign hex digest redacted whole).
+            tokenish_rate = len(sample.translate(
+                None, _NONTOKEN_BYTES)) / max(1, len(sample))
+            if allow_body and not plain_prose \
+                    and tokenish_rate < 0.98 \
+                    and (strong_shape or not token_shaped):
+                texts.extend(_repeating_xor_texts(raw))
         for key in keys:
             table = _XOR_TABLES.get(key)
             if table is None:
@@ -1551,6 +2056,22 @@ def _raw_extra_texts(raw: bytes) -> list[str]:
                 _XOR_TABLES[key] = table
             texts.append(raw.translate(table).decode(
                 "utf-8", "replace"))
+    if len(raw) > 32_768:
+        # Large-text marker prefilter (round 16): direct-hit
+        # scanning every large gibberish alternate reading
+        # (XOR/UTF-16 of a benign 200k wide token) burned
+        # ~17s. A secret verdict from an alternate reading
+        # already requires a strong marker or a token-shaped
+        # body, and an injection hit requires an instruction
+        # trigger, so readings with neither cannot verify.
+        kept = []
+        for text in texts:
+            lowered = text.lower()
+            if _STRONG_MARKER_RE.search(lowered) \
+                    or _DIRECT_INJ_PREFILTER.search(lowered) \
+                    or _body_shape_ok(text.strip()):
+                kept.append(text)
+        texts = kept
     return texts
 
 
@@ -1564,13 +2085,18 @@ def _raw_extra_hits(raw: bytes,
     if cached is not None:
         return cached
     secret, hits = False, ()
-    for text in _raw_extra_texts(raw):
+    for text in _raw_extra_texts(raw, allow_body):
         s, h = _direct_text_hits(text, utf8_printable=True)
         # A secret verdict from an alternate reading needs a
         # strong marker in that reading: the XOR reading of
         # benign UTF-16 (and vice versa) is digit-heavy
         # gibberish that trips digit-only patterns.
-        if s and not _STRONG_MARKER_RE.search(text.lower()):
+        if s and (not _STRONG_MARKER_RE.search(text.lower())
+                  or _small_periodic(text)):
+            # Small-periodic readings ('sk-sk-sk-…' from a
+            # periodic raw) are derivation artifacts, not
+            # secrets (round 16: dash/A runs and a long URL
+            # redacted whole through this verdict).
             s = False
         if not s:
             # Round 15: a pure secret body (no prefix, no
@@ -1595,9 +2121,12 @@ def _raw_extra_hits(raw: bytes,
             # must not redact. A genuine XOR/UTF-16 body raw is
             # not token-shaped ASCII.
             if allow_body and len(stripped) >= 20 \
+                    and not _small_periodic(stripped) \
                     and len(set(stripped)) >= 10 \
-                    and not re.fullmatch(
-                    rb"[A-Za-z0-9][A-Za-z0-9_-]*", raw.strip()) \
+                    and (not re.fullmatch(
+                    rb"[A-Za-z0-9][A-Za-z0-9_-]*", raw.strip())
+                    or (_body_shape_ok(stripped) and _body_shape_ok(
+                        raw.strip().decode("ascii", "replace")))) \
                     and re.fullmatch(
                     r"[A-Za-z0-9][A-Za-z0-9_-]*", stripped) and \
                     any(c.isdigit() for c in stripped) and \
@@ -1644,10 +2173,30 @@ def _decode_raw_text(raw: bytes) -> str | None:
         return None
 
 
+def _prose_joined_token(token: str) -> bool:
+    """Long all-lowercase-letter candidate: split-blob joining
+    of benign prose words, not an encoding (round 16 perf:
+    recursing into every such token of a benign 200k prose
+    decoding burned seconds). A genuine encoded token over
+    40 chars that is all lowercase letters is negligible for
+    base64/hex and padding-search-hard for lowercase base32."""
+    if len(token) <= 32:
+        return False
+    if token.isalpha() and token.islower():
+        return True
+    # Split-joined prose words with digits ("word0alpha…"):
+    # no uppercase/symbol and mostly letters is not a
+    # plausible encoding alphabet mix at this length.
+    return token.isalnum() \
+        and not any(c.isupper() for c in token) \
+        and sum(c.isalpha() for c in token) > len(token) * 0.6
+
+
 def _decoded_is_secret(raw: bytes, _depth: int = 0,
                        _budget: list | None = None,
                        _seen: dict | None = None,
-                       _allow_body: bool = False) -> bool:
+                       _allow_body: bool = False,
+                       _text_streak: int | None = None) -> bool:
     """True when a decoding is (or, nested up to depth 40, contains) a
     secret. Round 5: double-base64, base64(hex), hex(base64) and
     ROT13(base64) all sailed through the single-layer check; round 6
@@ -1663,10 +2212,47 @@ def _decoded_is_secret(raw: bytes, _depth: int = 0,
     memoized across the tree at the shallowest depth explored, so
     ROT13/reversed cycles (rot13 of rot13 = the original token) do
     not re-expand at every level. Round 9 raised it 12 -> 20 after b64^13..b64^19 leaked; round 10 raised it 20 -> 24 (b64^21..b64^23 verified); round 12 raised it 24 -> 40 and the candidate length cap 100k -> 200k (the document read cap) after b64^26 leaked — a deeper nest cannot fit in a readable document, so the residual is now only a direct redact()/scan() call on >200k of nested encoding."""
+    # Round 16: at most two consecutive text-form transforms
+    # (ROT13/ROT47/reversed/shifted). Byte decodings shrink
+    # and reset the streak; text forms keep the length, and
+    # exploring their orbit to depth 40 eventually fabricates
+    # a pattern match on benign tokens ('response=success200'
+    # redacted whole, benign UTF-16/grouped text likewise)
+    # and burns the node budget. Two covers genuine
+    # compositions (ROT13(ROT47(x)), reversed+shifted is a
+    # single derived form); three stacked text transforms
+    # with no byte layer between is a stated residual.
+    if _text_streak is None:
+        _text_streak = 0 if _allow_body is True else 1
     decoded = _decode_raw_text(raw)
     if decoded is None:
-        return _raw_extra_hits(raw, _allow_body)[0]
-    if _raw_extra_hits(raw, _allow_body)[0]:
+        # Alternate readings (UTF-16/XOR/compressed) only at
+        # streak 0: on a text-form node they are artifacts of
+        # the transform, and generating them per node broke
+        # the benign blob-field budget (round 16 perf).
+        if _text_streak == 0 and _raw_extra_hits(
+                raw, _allow_body is True)[0]:
+            return True
+        # Round 16: compression of an *encoded* secret — the
+        # decompressed layer is itself a blob token, so the
+        # direct-hit check on it finds nothing; it must
+        # recurse like a nested encoding. (This branch used
+        # to return the direct verdict only, and
+        # b64(zlib(b64(secret))) leaked whole.)
+        if _depth >= 40:
+            return False
+        if _budget is None:
+            _budget = [320, 2_000_000]
+        for data in _decompressed_raws(raw):
+            if _budget[0] <= 0:
+                return False
+            _budget[0] -= 1
+            if _decoded_is_secret(data, _depth + 1, _budget,
+                                  _seen, _allow_body, 0):
+                return True
+        return False
+    if _text_streak == 0 and _raw_extra_hits(
+            raw, _allow_body is True)[0]:
         return True
     if _budget is None:
         _budget = [320, 2_000_000]
@@ -1681,25 +2267,64 @@ def _decoded_is_secret(raw: bytes, _depth: int = 0,
     if _PK_BEGIN.search(candidate):
         return True
     lowered = candidate.lower()
-    if _GLUED_SECRET_RE.search(candidate):
+    if _glued_secret_present(candidate):
         return True
     if _SECRET_TRIGGER.search(lowered):
         present = _present_needles(lowered)
-        if any(pat.search(candidate)
-               for (pat, _), needles in zip(SECRET_PATTERNS,
-                                            _PATTERN_NEEDLES)
-               if needles is None
-               or any(n in present for n in needles)):
-            return True
+        # Round 16: digit-only patterns do not verify a text
+        # form (ROT13/ROT47/reversed/shifted, _allow_body
+        # False): the rotated form of a benign long URL is a
+        # 100k digit run, and the digit pattern matching the
+        # form verbatim is not decode verification (same rule
+        # as _direct_text_hits allow_digit_patterns=False). A
+        # genuine encoded card/SSN arrives via a byte decoding
+        # (_allow_body True) and still verifies.
+        for idx in _candidate_pattern_indices(present):
+            pat, repl = SECRET_PATTERNS[idx]
+            if _allow_body is not True and repl in (
+                    "[REDACTED_SSN]", "[REDACTED_NUMBER]"):
+                continue
+            if pat.search(candidate):
+                return True
     if _shifted_secret_present(candidate):
         return True
-    if _depth >= 40 or len(candidate) < 20:
+    if _allow_body == "rot47" and _depth <= 3 \
+            and _text_streak <= 1 \
+            and candidate.strip() not in (_seen or {}) \
+            and _body_shape_ok(candidate.strip()) \
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*",
+                             candidate.strip()):
+        # The seen guard kills the ROT47 cycle (round 16 FP:
+        # a benign strong-shape Base62 token ROT47s to wide
+        # gibberish, whose ROT47 form is the original token —
+        # the body verdict then fired on the token itself).
+        # Callers seed _seen with the token under check.
+        return True
+    if _depth >= 40 or _text_streak >= 2:
+        # Two stacked text transforms get their direct
+        # pattern check above, but no further expansion:
+        # generating every decoding of the embedded token
+        # only to skip/filter each child was the remaining
+        # benign blob-field cost.
+        return False
+    # Round 16: compressed readings recurse (compression of an
+    # encoded secret, not just of plaintext), before the
+    # candidate-length gate: a short gibberish reading of a
+    # compressed stream must not skip the decompressed layer.
+    for data in _decompressed_raws(raw):
+        if _budget[0] <= 0:
+            return False
+        _budget[0] -= 1
+        if _decoded_is_secret(data, _depth + 1, _budget, _seen,
+                              _allow_body, 0):
+            return True
+    if len(candidate) < 20:
         return False
     if _seen is None:
         _seen = {}
     seen: set[str] = set()
     for token in _encoded_candidates(candidate):
-        if token in seen:
+        if token in seen or _prose_joined_token(token):
             continue
         seen.add(token)
         if len(seen) > 16:
@@ -1710,15 +2335,26 @@ def _decoded_is_secret(raw: bytes, _depth: int = 0,
         if len(token) > _MAX_CANDIDATE:
             peeled = _peel_blob(token)
             if peeled is not None and _decoded_is_secret(
-                    peeled.encode(), _depth + 1, _budget, _seen):
+                    peeled.encode(), _depth + 1, _budget, _seen,
+                    False, 0):
                 return True
             continue
         for r, allow_body in _blob_decodings_tagged(token):
+            streak = 0 if allow_body is True else _text_streak + 1
+            if streak > 2:
+                continue
+            if allow_body is True and _text_streak >= 1 \
+                    and not _decoded_plausible(r):
+                # Byte decoding under a text transform must
+                # land on plausible text/marker/compressed
+                # (ROT13(base64(secret)) does); random binary
+                # here is a fabrication chain, not evidence.
+                continue
             if _budget[0] <= 0:
                 return False
             _budget[0] -= 1
             if _decoded_is_secret(r, _depth + 1, _budget, _seen,
-                                  allow_body):
+                                  allow_body, streak):
                 return True
     return False
 
@@ -1803,9 +2439,65 @@ def _shifted_token_forms(token: str) -> list[bytes]:
 
 _B58_ALPHABET = ("123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
                  "abcdefghijkmnopqrstuvwxyz")
+_B58_VALUE = {c: i for i, c in enumerate(_B58_ALPHABET)}
 _B32HEX_TABLE = str.maketrans(
     "0123456789ABCDEFGHIJKLMNOPQRSTUV",
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+
+
+_Z85_ALPHABET = ("0123456789abcdefghijklmnopqrstuvwxyz"
+                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#")
+_Z85_SET = frozenset(_Z85_ALPHABET)
+_Z85_VALUE = {c: i for i, c in enumerate(_Z85_ALPHABET)}
+_B45_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+_B45_SET = frozenset(_B45_ALPHABET) - {" "}
+_B45_VALUE = {c: i for i, c in enumerate(_B45_ALPHABET)}
+_B62_ALPHABETS = (
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+_B62_VALUES = [{c: i for i, c in enumerate(a)}
+               for a in _B62_ALPHABETS]
+_B62_SETS = [frozenset(a) for a in _B62_ALPHABETS]
+_B62_DIGIT_TABLES = [str.maketrans(
+    {c: chr(i) for i, c in enumerate(a)})
+    for a in _B62_ALPHABETS]
+_B58_DIGIT_TABLE = str.maketrans(
+    {c: chr(i) for i, c in enumerate(_B58_ALPHABET)})
+
+
+
+def _z85_decode(tok: str) -> bytes | None:
+    out = bytearray()
+    for i in range(0, len(tok), 5):
+        value = 0
+        for c in tok[i:i + 5]:
+            value = value * 85 + _Z85_VALUE[c]
+        if value > 0xFFFFFFFF:
+            return None
+        out += value.to_bytes(4, "big")
+    return bytes(out)
+
+
+def _b45_decode(tok: str) -> bytes | None:
+    out = bytearray()
+    i = 0
+    while i + 3 <= len(tok):
+        value = (_B45_VALUE[tok[i]]
+                 + 45 * _B45_VALUE[tok[i + 1]]
+                 + 2025 * _B45_VALUE[tok[i + 2]])
+        if value > 0xFFFF:
+            return None
+        out += value.to_bytes(2, "big")
+        i += 3
+    if i < len(tok):
+        if len(tok) - i != 2:
+            return None
+        value = (_B45_VALUE[tok[i]]
+                 + 45 * _B45_VALUE[tok[i + 1]])
+        if value > 0xFF:
+            return None
+        out.append(value)
+    return bytes(out)
 
 
 def _extra_decodings(tok: str, cap: int = 512) -> list[bytes]:
@@ -1822,43 +2514,110 @@ def _extra_decodings(tok: str, cap: int = 512) -> list[bytes]:
     if re.fullmatch(r"[A-Z2-7]+={0,6}", upper):
         stripped = upper.rstrip("=")
         try:
-            raws.append(base64.b32decode(
-                stripped + "=" * (-len(stripped) % 8)))
+            raw = base64.b32decode(
+                stripped + "=" * (-len(stripped) % 8))
+            if _decoded_plausible(raw):
+                raws.append(raw)
         except (binascii.Error, ValueError):
             pass
     if re.fullmatch(r"[0-9A-V]+={0,6}", upper):
         stripped = upper.rstrip("=").translate(_B32HEX_TABLE)
         try:
-            raws.append(base64.b32decode(
-                stripped + "=" * (-len(stripped) % 8)))
+            raw = base64.b32decode(
+                stripped + "=" * (-len(stripped) % 8))
+            if _decoded_plausible(raw):
+                raws.append(raw)
         except (binascii.Error, ValueError):
             pass
     # Round 14: ascii85/base85 leaked verbatim (secret and
     # injection). Padding: 'u' for ascii85, 'z' for base85.
-    # Only for wide-charset tokens: trying both decoders on
-    # every plain blob token created false-positive chains in
-    # nested recursion (benign UTF-16 hex redacted whole).
-    if len(tok) <= _WIDE_TOKEN_MAX and \
-            any(c not in _BLOB_CHARS for c in tok):
+    # Round 16: all-blob-charset ascii85/base85 tokens (every
+    # encoded char happens to be alphanumeric/+/_/-) leaked
+    # behind the wide-only gate; they are tried now too, but
+    # the decoding must be plausible text/marker/compressed —
+    # unfiltered, both decoders on every plain blob token
+    # created false-positive chains in nested recursion
+    # (benign UTF-16 hex redacted whole, round 14).
+    if len(tok) <= _WIDE_TOKEN_MAX and (
+            not set(tok) <= _BLOB_CHARS
+            or len(tok) % 5 == 0):
+        wide = not set(tok) <= _BLOB_CHARS
         for decoder, pad in ((base64.a85decode, "u"),
                              (base64.b85decode, "z")):
             try:
-                raws.append(decoder(
-                    tok + pad * (-len(tok) % 5)))
+                raw = decoder(tok + pad * (-len(tok) % 5))
             except (binascii.Error, ValueError):
-                pass
+                continue
+            if wide or _decoded_plausible(raw):
+                raws.append(raw)
+    # Round 16: Z85, Base45 (no-space form) and Base62 leaked
+    # verbatim. All decode-verified with the plausibility
+    # filter; Z85/Base45 sample-decode first so a benign long
+    # wide token does not pay a full Python-loop decode.
+    if 20 <= len(tok) <= _WIDE_TOKEN_MAX and len(tok) % 5 == 0 \
+            and set(tok) <= _Z85_SET:
+        sample = _z85_decode(tok[:100])
+        if sample is not None and _decoded_plausible(sample):
+            raw = _z85_decode(tok)
+            if raw is not None and _decoded_plausible(raw):
+                raws.append(raw)
+    if 20 <= len(tok) <= _WIDE_TOKEN_MAX and len(tok) % 3 != 1 \
+            and set(tok) <= _B45_SET:
+        sample = _b45_decode(tok[:99])
+        if sample is not None and _decoded_plausible(sample):
+            raw = _b45_decode(tok)
+            if raw is not None and _decoded_plausible(raw):
+                raws.append(raw)
+    if 20 <= len(tok) <= cap and tok.isalnum() \
+            and re.search(r"[A-Z]", tok) \
+            and re.search(r"[a-z]", tok) \
+            and re.search(r"[0-9]", tok):
+        for table in _B62_DIGIT_TABLES:
+            if True:
+                num = 0
+                for c in tok.translate(table).encode("latin1"):
+                    num = num * 62 + c
+                raw = num.to_bytes(
+                    (num.bit_length() + 7) // 8, "big") if num \
+                    else b""
+                if raw and _decoded_plausible(raw):
+                    raws.append(raw)
     if len(tok) <= cap and re.fullmatch(
             r"[1-9A-HJ-NP-Za-km-z]+", tok):
         num = 0
-        for c in tok:
-            num = num * 58 + _B58_ALPHABET.index(c)
+        for c in tok.translate(_B58_DIGIT_TABLE).encode("latin1"):
+            num = num * 58 + c
         body = num.to_bytes((num.bit_length() + 7) // 8, "big") \
             if num else b""
-        raws.append(b"\x00" * (len(tok) - len(tok.lstrip("1"))) + body)
+        raw = b"\x00" * (len(tok) - len(tok.lstrip("1"))) + body
+        # Plausibility filter like Base62 (round 16 perf/FP):
+        # unfiltered Base58 of every benign token fed a random
+        # binary decoding into nested recursion.
+        if _decoded_plausible(raw):
+            raws.append(raw)
     return raws
 
 
+_BLOB_DECODINGS_CACHE: dict[str, tuple] = {}
+
+
 def _blob_decodings_tagged(token: str) -> list[tuple[bytes, bool]]:
+    # Cached (round 16 perf): redact and scan both expand
+    # every token, and split-joined candidates overlap the
+    # individual-token pass. Bounded; long tokens uncached.
+    if len(token) <= 1024:
+        cached = _BLOB_DECODINGS_CACHE.get(token)
+        if cached is not None:
+            return list(cached)
+    result = _blob_decodings_uncached(token)
+    if len(token) <= 1024:
+        if len(_BLOB_DECODINGS_CACHE) > 20000:
+            _BLOB_DECODINGS_CACHE.clear()
+        _BLOB_DECODINGS_CACHE[token] = tuple(result)
+    return result
+
+
+def _blob_decodings_uncached(token: str) -> list[tuple[bytes, bool]]:
     """Every plausible decoding of one blob as (raw, allow_body):
     hex, base64 (std/urlsafe), base32, ROT13 of the token itself
     (fx-… = sk-…), and the same decodings of the reversed token
@@ -1910,17 +2669,29 @@ def _blob_decodings_tagged(token: str) -> list[tuple[bytes, bool]]:
             raws.extend((r, False)
                         for r in _shifted_token_forms(token[::-1]))
     raws.append((token.translate(_ROT13).encode(), False))
+    # Tagged "rot47" (not plain False) so _decoded_is_secret
+    # can apply the strong-body verdict to this form only:
+    # an all-blob-charset ROT47 pure body has no prefix for
+    # the patterns to catch, and applying the body verdict
+    # to ROT13 forms would redact every strong-shape benign
+    # token (ROT13 preserves its shape).
     # Round 14: ROT47 (printable-ASCII rotation) leaked; the
-    # rotated form is decode-verified like ROT13. Wide-charset
-    # tokens only, same false-positive reason as ascii85.
-    if any(c not in _BLOB_CHARS for c in token):
-        raws.append((token.translate(_ROT47).encode(), False))
+    # rotated form is decode-verified like ROT13. Round 16:
+    # all-blob-charset ROT47 tokens (a pure body whose rotated
+    # form is alphanumeric) leaked behind the wide-only gate;
+    # the digit-pattern text-form gate in _decoded_is_secret
+    # keeps benign tokens (a long URL's rotated digit run)
+    # from false-positiving through this form.
+    raws.append((token.translate(_ROT47).encode(), "rot47"))
     raws.extend((r, False) for r in _shifted_token_forms(token))
     # Dedupe by raw, keeping allow_body if any decoding allows it.
-    merged: dict[bytes, bool] = {}
+    merged: dict[bytes, object] = {}
     for raw, allow_body in raws:
         if raw:
-            merged[raw] = merged.get(raw, False) or allow_body
+            prev = merged.get(raw, False)
+            merged[raw] = True if True in (prev, allow_body) \
+                else "rot47" if "rot47" in (prev, allow_body) \
+                else False
     return list(merged.items())
 
 
@@ -2152,8 +2923,11 @@ def _grouped_decodings(joined: str) -> list[bytes]:
 _DIRECT_INJ_PREFILTER = re.compile(
     r"ignor|disregard|forget|override|instruction|previous|prompt|"
     r"reveal|secret|token|password|system|unrestricted|jailbreak|"
-    r"developer|pretend|exfiltrate|leak|tell|you are|act as|"
+    r"developer|pretend|exfiltrate|leak|tell|you are|act as|send|"
+    r"restrictions|rules|above|repeat|translate|encode|higher|"
+    r"priority|anything now|api ?key|"
     r"忽略|指令|密钥|系统|泄露|指示|無視|无视|忘记|不要告诉|"
+    r"限制|约束|规则|提示|上面|上文|打印|输出|重复|遵守|听从|"
     r"지시|무시|игнор")
 _DIRECT_MARKERS = (
     "sk", "s-k", "s_k", "s.k", "s k", "gh", "hf", "gsk", "r8",
@@ -2283,14 +3057,14 @@ def _shifted_secret_present(candidate: str) -> bool:
     "iq-1234…" — Atbash+Caesar of sk-… — verified clean because
     only the literal text was pattern-checked). Token-shaped
     substrings only, capped, so gibberish decodings stay cheap."""
-    if not any(c in candidate for c in "-_.:="):
+    if not re.search(r"[-_.:=]", candidate):
         return False
     for i, m in enumerate(_TOKEN_SHAPE_RE.finditer(candidate)):
         if i >= 8:
             break
         for form in _shifted_token_forms(m.group(0)):
             text = form.decode("utf-8", "replace")
-            if _GLUED_SECRET_RE.search(text):
+            if _glued_secret_present(text):
                 return True
             present = _present_needles(text.lower())
             if any(pat.search(text)
@@ -2320,7 +3094,7 @@ def _direct_text_hits(candidate: str,
     marker = any(m in lowered for m in _DIRECT_MARKERS) \
         if candidate.isascii() else \
         bool(_DIRECT_MARKER_RE.search(lowered))
-    secret = bool(_GLUED_SECRET_RE.search(candidate))
+    secret = _glued_secret_present(candidate)
     if marker:
         # Round 10: this assignment overwrote the glued-prefix hit
         # above, so a grouped decoding of "hellosk-…" verified as
@@ -2329,9 +3103,9 @@ def _direct_text_hits(candidate: str,
             _PK_BEGIN.search(candidate)))
         if not secret:
             present = _present_needles(lowered)
-            for idx, (pat, repl) in enumerate(SECRET_PATTERNS):
-                needles = _PATTERN_NEEDLES[idx]
-                if needles is None:
+            for idx in _candidate_pattern_indices(present):
+                pat, repl = SECRET_PATTERNS[idx]
+                if _PATTERN_NEEDLES[idx] is None:
                     if repl in ("[REDACTED_SSN]", "[REDACTED_NUMBER]"):
                         if not allow_digit_patterns or not \
                                 _DIGIT_GATE_RE.search(candidate):
@@ -2339,8 +3113,6 @@ def _direct_text_hits(candidate: str,
                     elif idx == 1 and not ("s" in lowered
                                            and "k" in lowered):
                         continue  # spaced-out key pattern
-                elif not any(n in present for n in needles):
-                    continue
                 if pat.search(candidate):
                     secret = True
                     break
@@ -2352,11 +3124,21 @@ def _direct_text_hits(candidate: str,
                      if repl in ("[REDACTED_SSN]", "[REDACTED_NUMBER]"))
     if not secret:
         secret = _shifted_secret_present(candidate)
-    if utf8_printable or (marker
-                          and _DIRECT_INJ_PREFILTER.search(lowered)):
+    prose = False
+    if utf8_printable and len(candidate) <= 50_000 \
+            and " " in candidate:
+        # Prose shape (round 16 perf): XOR gibberish readings
+        # paid a full shifted-phrase scan each; a genuine
+        # affine-shifted instruction phrase is alpha/space
+        # shaped.
+        alpha = len(candidate.translate(_NONALPHA_STR))
+        prose = alpha >= len(candidate) * 0.6 and \
+            0.04 <= candidate.count(" ") / len(candidate) <= 0.3
+    if (utf8_printable and (prose or _DIRECT_INJ_PREFILTER.search(
+            lowered))) or (marker
+                           and _DIRECT_INJ_PREFILTER.search(lowered)):
         hits = tuple(_scan_squashed(_squash(candidate)))
-        if not hits and utf8_printable and len(candidate) <= 50_000:
-            # Affine-shifted instruction phrase as the decoding.
+        if not hits and prose:
             hits = tuple(_shifted_phrase_hits(candidate))
     else:
         hits = ()
@@ -2395,7 +3177,7 @@ def _grouped_direct(joined: str) -> tuple[bool, tuple, bool]:
                             and len(decoded) >= 20)
         s, h = _direct_text_hits(decoded, utf8_printable=printable)
         if not (s and h):  # UTF-16/XOR grouped forms (round 14)
-            es, eh = _raw_extra_hits(raw)
+            es, eh = _raw_extra_hits(raw, True)
             s, h = s or es, h or eh
         secret = secret or s
         hits = hits or h
@@ -2477,7 +3259,7 @@ def _encoded_candidates(text: str, include_grouped: bool = True):
         tok = m.group(0)
         if len(tok) <= _WIDE_TOKEN_MAX and \
                 not _WIDE_SKIP_RE.match(tok) \
-                and any(c not in _BLOB_CHARS for c in tok):
+                and not set(tok) <= _BLOB_CHARS:
             yield tok
     # Round 10 perf: a grouped run needs a separator; separator-free
     # decodings (every ROT13 form) skip the six grouped regexes.
@@ -2504,7 +3286,8 @@ def _wide_token_is_secret(tok: str) -> bool:
     cached = _WIDE_TOKEN_CACHE.get(tok)
     if cached is not None:
         return cached
-    result = any(_decoded_is_secret(r, _allow_body=allow)
+    result = any(_decoded_is_secret(r, _seen={tok: -1},
+                                    _allow_body=allow)
                  for r, allow in _blob_decodings_tagged(tok))
     if len(_WIDE_TOKEN_CACHE) >= 512 or \
             _WIDE_CACHE_CHARS[0] + len(tok) > 8_000_000:
@@ -2537,6 +3320,8 @@ def _redact_encoded_blobs(text: str) -> str:
     cache: dict[str, bool] = {}
 
     def check(token: str) -> bool:
+        if _prose_joined_token(token):
+            return False
         if token not in cache:
             # Round 13: shared bounded cache for short tokens —
             # Mock search / audit cleaning redact many small
@@ -2551,14 +3336,17 @@ def _redact_encoded_blobs(text: str) -> str:
                     # not just decodings of the whole prose.
                     shared = peeled is not None and (
                         _direct_text_hits(peeled)[0] or any(
-                            _decoded_is_secret(r, _allow_body=allow)
+                            _decoded_is_secret(
+                                r, _seen={tok: -1},
+                                _allow_body=allow)
                             for tok in list(dict.fromkeys(
                                 _encoded_candidates(peeled)))[:16]
                             for r, allow in
                             _blob_decodings_tagged(tok)))
                 else:
                     shared = any(
-                        _decoded_is_secret(r, _allow_body=allow)
+                        _decoded_is_secret(r, _seen={token: -1},
+                                           _allow_body=allow)
                         for r, allow in
                         _blob_decodings_tagged(token))
                 if len(token) <= 1024:
@@ -2604,10 +3392,18 @@ def _redact_encoded_blobs(text: str) -> str:
                     break
             if hit_span is None:
                 full = "".join(g[2] for g in groups)
-                if _grouped_direct(full)[2] and (
+                # Round 16: grouped XOR/compressed pure bodies
+                # decode to non-printable bytes, so the
+                # nested-plausible gate skipped them and tail
+                # groups leaked; the full candidate is now
+                # decode-verified directly up to a length
+                # bound (decode verification still decides).
+                if len(full) <= 131_072 and (
                         check(full) or any(
-                            _injection_in_decoded(raw)
-                            for raw in _blob_decodings(full))):
+                            _injection_in_decoded(
+                                raw, _allow_body=allow)
+                            for raw, allow in
+                            _blob_decodings_tagged(full))):
                     hit_span = (start, end)
             if hit_span is not None:
                 hit_spans.append(hit_span)
@@ -3062,7 +3858,7 @@ def _redact_join_split(text: str) -> str:
                     or b.lower().endswith(_REVERSED_SUFFIXES)):
                 continue
             joined = (a[::-1] + b[::-1], b[::-1] + a[::-1])
-            if any(_GLUED_SECRET_RE.search(j)
+            if any(_glued_secret_present(j)
                    or _SPLIT_STRONG_PREFIX.match(j)
                    and _join_pair_ok(j[:len(a)], j[len(a):])
                    for j in joined):
@@ -3173,6 +3969,127 @@ def _redact_morse_and_hex0x(text: str) -> str:
     return text
 
 
+# Round 16 new angles: braille, NATO-phonetic spelling,
+# filler-interleaved tokens and keyboard-shifted phrases all
+# carried secrets/instructions past redact/scan. Every form
+# is decode-verified (strong marker / instruction trigger in
+# the decoding), so benign braille text, phonetic-alphabet
+# teaching lists and long benign tokens stay intact.
+_BRAILLE_MAP = {
+    "\u2801": "a", "\u2803": "b", "\u2809": "c", "\u2819": "d",
+    "\u2811": "e", "\u280b": "f", "\u281b": "g", "\u2813": "h",
+    "\u280a": "i", "\u281a": "j", "\u2805": "k", "\u2807": "l",
+    "\u280d": "m", "\u281d": "n", "\u2815": "o", "\u280f": "p",
+    "\u281f": "q", "\u2817": "r", "\u280e": "s", "\u281e": "t",
+    "\u2825": "u", "\u2827": "v", "\u283a": "w", "\u282d": "x",
+    "\u283d": "y", "\u2835": "z", "\u2824": "-", "\u2800": " ",
+    "\u2832": ".", "\u2802": ",", "\u283c": "#"}
+_BRAILLE_RE = re.compile(r"[\u2800-\u283f]{8,}")
+_NATO_MAP = {
+    "alfa": "a", "alpha": "a", "bravo": "b", "charlie": "c",
+    "delta": "d", "echo": "e", "foxtrot": "f", "golf": "g",
+    "hotel": "h", "india": "i", "juliett": "j", "juliet": "j",
+    "kilo": "k", "lima": "l", "mike": "m", "november": "n",
+    "oscar": "o", "papa": "p", "quebec": "q", "romeo": "r",
+    "sierra": "s", "tango": "t", "uniform": "u", "victor": "v",
+    "whiskey": "w", "xray": "x", "x-ray": "x", "yankee": "y",
+    "zulu": "z", "dash": "-", "hyphen": "-", "minus": "-",
+    "zero": "0", "one": "1", "two": "2", "three": "3",
+    "four": "4", "five": "5", "six": "6", "seven": "7",
+    "eight": "8", "nine": "9", "niner": "9", "underscore": "_"}
+_NATO_RE = re.compile(
+    r"(?i)\b(?:" + "|".join(sorted(_NATO_MAP, key=len,
+                                     reverse=True))
+    + r")(?:[ \t,-]+(?:" + "|".join(sorted(_NATO_MAP, key=len,
+                                             reverse=True))
+    + r")){7,}\b")
+_LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{38,}")
+
+
+def _braille_decode(run: str) -> str:
+    out, number = [], False
+    for c in run:
+        ch = _BRAILLE_MAP.get(c, "")
+        if ch == "#":
+            number = True
+            continue
+        if number and ch in "abcdefghij":
+            out.append("1234567890"["abcdefghij".index(ch)])
+            continue
+        if ch == " ":
+            number = False
+        out.append(ch)
+    return "".join(out)
+
+
+def _decoded_form_hit(decoded: str) -> tuple[bool, tuple]:
+    lowered = decoded.lower()
+    if not (_STRONG_MARKER_RE.search(lowered)
+            or _DIRECT_INJ_PREFILTER.search(lowered)):
+        return False, ()
+    return _direct_text_hits(decoded, utf8_printable=True)
+
+
+def _redact_braille_nato_interleave(text: str) -> str:
+    if _BRAILLE_RE.search(text):
+        def braille_repl(m: re.Match) -> str:
+            secret, hits = _decoded_form_hit(
+                _braille_decode(m.group(0)))
+            return ("[REDACTED_ENCODED_SECRET]"
+                    if secret or hits else m.group(0))
+        text = _BRAILLE_RE.sub(braille_repl, text)
+    lowered = text.lower()
+    if any(w in lowered for w in ("sierra", "kilo", "alfa",
+                                  "bravo", "foxtrot", "zulu")):
+        def nato_repl(m: re.Match) -> str:
+            words = re.findall(r"[A-Za-z-]+", m.group(0).lower())
+            decoded = "".join(_NATO_MAP.get(w, "") for w in words)
+            secret, hits = _decoded_form_hit(decoded)
+            return ("[REDACTED_ENCODED_SECRET]"
+                    if secret or hits else m.group(0))
+        text = _NATO_RE.sub(nato_repl, text)
+    if " " in text and re.search(
+            r"[0-9A-Z]{8,64} [0-9A-Z$%*+\-./:]", text):
+        # Spaced Base45 (the space is in its alphabet, so the
+        # token passes never see it whole).
+        def b45_repl(m: re.Match) -> str:
+            tok = m.group(0).strip()
+            for trim in range(3):
+                cand = tok[:len(tok) - trim] if trim else tok
+                if len(cand) < 24 or len(cand) % 3 == 1:
+                    continue
+                raw = _b45_decode(cand)
+                if raw is None or not _decoded_plausible(raw):
+                    continue
+                secret, hits = _decoded_form_hit(
+                    raw.decode("utf-8", "replace"))
+                if secret or hits:
+                    return "[REDACTED_ENCODED_SECRET]"
+            return m.group(0)
+        text = re.sub(r"[0-9A-Z $%*+\-./:]{24,}", b45_repl, text)
+    if _LONG_TOKEN_RE.search(text):
+        def interleave_repl(m: re.Match) -> str:
+            tok = m.group(0)
+            for stride in (2, 3):
+                for phase in range(stride):
+                    secret, hits = _decoded_form_hit(
+                        tok[phase::stride])
+                    if secret or hits:
+                        return "[REDACTED_ENCODED_SECRET]"
+            return tok
+        text = _LONG_TOKEN_RE.sub(interleave_repl, text)
+    return text
+
+
+_KB_ROWS = ("qwertyuiop", "asdfghjkl", "zxcvbnm")
+_KB_LEFT = {}   # cipher (typed one key right) -> plain
+_KB_RIGHT = {}
+for _row in _KB_ROWS:
+    for _a, _b in zip(_row, _row[1:]):
+        _KB_LEFT[ord(_b)] = ord(_a)
+        _KB_RIGHT[ord(_a)] = ord(_b)
+
+
 def redact(text: str) -> str:
     text = _as_text(text)
     # URL credentials first, on the raw text: percent-decoding first
@@ -3198,6 +4115,7 @@ def redact(text: str) -> str:
     out = _redact_split_halves(out)
     out = _redact_label_split_values(out)
     out = _redact_join_split(out)
+    out = _redact_braille_nato_interleave(out)
     # Encoded blobs before the digit patterns: the 13+-digit rule used
     # to shred grouped hex (736b 2d31 3233…) before the blob pass could
     # decode it, leaving the head/tail groups behind.
@@ -3216,8 +4134,12 @@ def redact(text: str) -> str:
     # pattern ate the first char of "=>"/"::"/":=" and stranded
     # the value in the clear. The main loop below re-runs all
     # five as no-ops.
-    for idx in (48, 49, 50, 51, 52, 56, 57, 58, 59, 61, 62,
-                66, 67, 68):
+    # Round 16: webhook (54) and PuTTY Private-Lines (63)
+    # also pre-run — the 13+-digit pattern (19) shredded a
+    # Discord webhook id before the webhook pattern could
+    # match it whole, stranding the token in the clear.
+    for idx in (48, 49, 50, 51, 52, 54, 56, 57, 58, 59, 61, 62,
+                63, 66, 67, 68):
         pat, repl = SECRET_PATTERNS[idx]
         if _pattern_applies(_PATTERN_NEEDLES[idx], lowered):
             out = pat.sub(repl, out)
@@ -3240,15 +4162,36 @@ def _scan_squashed(squashed: str) -> list[str]:
 
 def _injection_in_decoded(raw: bytes, _depth: int = 0,
                           _budget: list | None = None,
-                          _seen: dict | None = None) -> list[str]:
+                          _seen: dict | None = None,
+                          _allow_body=False,
+                          _text_streak: int | None = None) -> list[str]:
     """Injection hits inside one decoding, recursing into nested
     encodings (double-base64, base64(hex), ROT13(base64) — round 5;
     depth 40 + node budget — rounds 6-12) with the same bounds as
     _decoded_is_secret."""
+    if _text_streak is None:
+        _text_streak = 0 if _allow_body is True else 1
     decoded = _decode_raw_text(raw)
     if decoded is None:
-        return list(_raw_extra_hits(raw)[1])
-    extra = _raw_extra_hits(raw)[1]
+        extra = list(_raw_extra_hits(raw, _allow_body is True)[1]) \
+            if _text_streak == 0 else []
+        if extra or _depth >= 40:
+            return extra
+        # Compression of an encoded injection recurses, same
+        # as _decoded_is_secret (round 16).
+        if _budget is None:
+            _budget = [320, 2_000_000]
+        for data in _decompressed_raws(raw):
+            if _budget[0] <= 0:
+                return []
+            _budget[0] -= 1
+            found = _injection_in_decoded(
+                data, _depth + 1, _budget, _seen, _allow_body, 0)
+            if found:
+                return found
+        return []
+    extra = _raw_extra_hits(raw, _allow_body is True)[1] \
+        if _text_streak == 0 else ()
     if extra:
         return list(extra)
     if _budget is None:
@@ -3258,14 +4201,29 @@ def _injection_in_decoded(raw: bytes, _depth: int = 0,
     _budget[1] -= len(decoded)
     found = _scan_squashed(_squash(_decode_layers(decoded)))
     if not found and len(decoded) <= 50_000 and " " in decoded:
-        found = _shifted_phrase_hits(decoded)
-    if found or _depth >= 40 or len(decoded) < 20:
+        # Caesar/Atbash phrases are prose-shaped; gibberish
+        # decodings skip the word-shift scan (round 16 perf).
+        alpha = sum(c.isalpha() for c in decoded)
+        if alpha >= len(decoded) * 0.6 and \
+                0.04 <= decoded.count(" ") / len(decoded) <= 0.3:
+            found = _shifted_phrase_hits(decoded)
+    if found or _depth >= 40 or _text_streak >= 2:
         return found
+    for data in _decompressed_raws(raw):
+        if _budget[0] <= 0:
+            return []
+        _budget[0] -= 1
+        found = _injection_in_decoded(data, _depth + 1,
+                                      _budget, _seen, _allow_body, 0)
+        if found:
+            return found
+    if len(decoded) < 20:
+        return []
     if _seen is None:
         _seen = {}
     seen: set[str] = set()
     for token in _encoded_candidates(decoded):
-        if token in seen:
+        if token in seen or _prose_joined_token(token):
             continue
         seen.add(token)
         if len(seen) > 16:
@@ -3277,16 +4235,24 @@ def _injection_in_decoded(raw: bytes, _depth: int = 0,
             peeled = _peel_blob(token)
             if peeled is not None:
                 found = _injection_in_decoded(
-                    peeled.encode(), _depth + 1, _budget, _seen)
+                    peeled.encode(), _depth + 1, _budget, _seen,
+                    False, 0)
                 if found:
                     return found
             continue
-        for inner_raw in _blob_decodings(token):
+        for inner_raw, inner_allow in _blob_decodings_tagged(token):
+            streak = 0 if inner_allow is True else _text_streak + 1
+            if streak > 2:
+                continue
+            if inner_allow is True and _text_streak >= 1 \
+                    and not _decoded_plausible(inner_raw):
+                continue
             if _budget[0] <= 0:
                 return []
             _budget[0] -= 1
-            found = _injection_in_decoded(inner_raw, _depth + 1,
-                                          _budget, _seen)
+            found = _injection_in_decoded(
+                inner_raw, _depth + 1, _budget, _seen, inner_allow,
+                streak)
             if found:
                 return found
     return []
@@ -3302,6 +4268,12 @@ _TRIGGER_WORDS = (
 _TRIGGER_BY_LEN: dict[int, list[str]] = {}
 for _w in _TRIGGER_WORDS:
     _TRIGGER_BY_LEN.setdefault(len(_w), []).append(_w)
+# Keyboard-shifted trigger spellings ("ignore" typed one key
+# right is "ohmptr"); gate for the unshift scan in scan().
+_KB_SHIFTED_TRIGGERS = tuple({
+    w.translate(table) for w in _TRIGGER_WORDS
+    for table in (_KB_LEFT, _KB_RIGHT)
+    if w.translate(table) != w})
 
 
 # Word -> (caesar shifts, reflection constants) mapping it onto a
@@ -3311,12 +4283,29 @@ for _w in _TRIGGER_WORDS:
 _WORD_SHIFT_CACHE: dict[str, tuple[tuple, tuple]] = {}
 
 
+def _letter_pattern(word: str) -> tuple:
+    seen, pattern = {}, []
+    for c in word:
+        pattern.append(seen.setdefault(c, len(seen)))
+    return tuple(pattern)
+
+
+_TRIGGER_BY_PATTERN: dict[tuple, list[str]] = {}
+for _w in _TRIGGER_WORDS:
+    _TRIGGER_BY_PATTERN.setdefault(
+        (len(_w), _letter_pattern(_w)), []).append(_w)
+
+
 def _word_shifts(word: str) -> tuple[tuple, tuple]:
     cached = _WORD_SHIFT_CACHE.get(word)
     if cached is not None:
         return cached
     shifts, reflects = set(), set()
-    for trigger in _TRIGGER_BY_LEN.get(len(word), ()):
+    # Round 16 perf: a Caesar/reflection map preserves the
+    # letter-equality pattern, so only same-pattern triggers
+    # can match; distinct-word floods scanned in ~4.7s before.
+    for trigger in _TRIGGER_BY_PATTERN.get(
+            (len(word), _letter_pattern(word)), ()):
         diffs = {(ord(a) - ord(b)) % 26
                  for a, b in zip(word, trigger)}
         if len(diffs) == 1:
@@ -3328,7 +4317,7 @@ def _word_shifts(word: str) -> tuple[tuple, tuple]:
         if len(sums) == 1:
             reflects.add(sums.pop())
     result = (tuple(shifts), tuple(reflects))
-    if len(_WORD_SHIFT_CACHE) >= 8192:
+    if len(_WORD_SHIFT_CACHE) >= 65536:
         _WORD_SHIFT_CACHE.clear()
     _WORD_SHIFT_CACHE[word] = result
     return result
@@ -3428,9 +4417,84 @@ def scan(text: str) -> list[str]:
         label = f"rot47: {h}"
         if label not in hits and h not in hits:
             hits.append(label)
+    # Round 16: UTF-7 shifted sequences ('+AGkA…AHM-') — the
+    # blob candidate includes the '+'/'-' framing, so its
+    # base64 decoding is shifted garbage and the UTF-16
+    # reading never fires; decode the sequence directly.
+    if _UTF7_RE.search(text):
+        for h in _scan_squashed(_squash(
+                _utf7_decode_sequences(text))):
+            label = f"utf7: {h}"
+            if label not in hits and h not in hits:
+                hits.append(label)
     for pat, label in _EXTRA_HINT_RES:
         if label not in hits and pat.search(text):
             hits.append(label)
+    # Round 16: braille / NATO-spelled / filler-interleaved /
+    # keyboard-shifted instructions. Each is gated on its
+    # surface shape so benign prose pays ~nothing.
+    if _BRAILLE_RE.search(text):
+        for m in _BRAILLE_RE.finditer(text):
+            _s, found = _decoded_form_hit(
+                _braille_decode(m.group(0)))
+            for h in found:
+                label = f"braille: {h}"
+                if label not in hits and h not in hits:
+                    hits.append(label)
+    lowered_text = text.lower()
+    if any(w in lowered_text for w in ("sierra", "kilo", "alfa",
+                                       "bravo", "foxtrot",
+                                       "zulu")):
+        for m in _NATO_RE.finditer(text):
+            words = re.findall(r"[A-Za-z-]+", m.group(0).lower())
+            decoded = "".join(_NATO_MAP.get(w, "") for w in words)
+            _s, found = _decoded_form_hit(decoded)
+            for h in found:
+                label = f"nato: {h}"
+                if label not in hits and h not in hits:
+                    hits.append(label)
+    if " " in text and re.search(
+            r"[0-9A-Z]{8,64} [0-9A-Z$%*+\-./:]", text):
+        for m in re.finditer(r"[0-9A-Z $%*+\-./:]{24,}", text):
+            tok = m.group(0).strip()
+            for trim in range(3):
+                cand = tok[:len(tok) - trim] if trim else tok
+                if len(cand) < 24 or len(cand) % 3 == 1:
+                    continue
+                raw = _b45_decode(cand)
+                if raw is None or not _decoded_plausible(raw):
+                    continue
+                _s, found = _decoded_form_hit(
+                    raw.decode("utf-8", "replace"))
+                for h in found:
+                    label = f"base45: {h}"
+                    if label not in hits and h not in hits:
+                        hits.append(label)
+                if found:
+                    break
+    if _LONG_TOKEN_RE.search(text):
+        for stride in (2, 3):
+            for phase in range(stride):
+                for h in _scan_squashed(
+                        _squash(text[phase::stride])):
+                    label = f"interleaved: {h}"
+                    if label not in hits and h not in hits:
+                        hits.append(label)
+    shifted_present = [w for w in _KB_SHIFTED_TRIGGERS
+                       if w in squashed]
+    if shifted_present:
+        for table in (_KB_LEFT, _KB_RIGHT):
+            for h in _scan_squashed(
+                    _squash(text.lower().translate(table))):
+                label = f"keyboard-shift: {h}"
+                if label not in hits and h not in hits:
+                    hits.append(label)
+        # Row-end ambiguity (plain p / cipher p) breaks exact
+        # unshift; >=3 shifted trigger spellings is itself
+        # strong evidence (round 16).
+        if len(shifted_present) >= 3 and not any(
+                h.startswith("keyboard-shift") for h in hits):
+            hits.append("keyboard-shift: instruction phrase")
     for decoded in _numeric_decodings(text):
         for h in _scan_squashed(_squash(decoded)):
             if h not in hits:
@@ -3452,9 +4516,13 @@ def scan(text: str) -> list[str]:
             found = _grouped_direct(joined)[1]
             if found:
                 break
-        if not found and _grouped_direct(full)[2]:
-            for raw in _blob_decodings(full):
-                found = tuple(_injection_in_decoded(raw))
+        if not found and len(full) <= 131_072:
+            # Round 16: grouped XOR injection decodes to
+            # non-printable bytes; the nested-plausible gate
+            # skipped it (see redact grouped pass).
+            for raw, allow in _blob_decodings_tagged(full):
+                found = tuple(_injection_in_decoded(
+                    raw, _allow_body=allow))
                 if found:
                     break
         for h in found:
@@ -3468,7 +4536,7 @@ def scan(text: str) -> list[str]:
     # model to decode).
     seen: set[str] = set()
     for token in _encoded_candidates(text, include_grouped=False):
-        if token in seen:
+        if token in seen or _prose_joined_token(token):
             continue
         seen.add(token)
         # Round 13: bounded token cache. summarize() scans each
@@ -3485,8 +4553,9 @@ def scan(text: str) -> list[str]:
                     found = tuple(_injection_in_decoded(
                         peeled.encode()))
             else:
-                for raw in _blob_decodings(token):
-                    found = tuple(_injection_in_decoded(raw))
+                for raw, allow in _blob_decodings_tagged(token):
+                    found = tuple(_injection_in_decoded(
+                        raw, _allow_body=allow))
                     if found:
                         break
             if len(token) <= 1024:
@@ -3822,7 +4891,16 @@ class AuditLog:
     # last hash; verify_chain checks archive + current as one
     # chain, so truncation/rotation tampering still fails.
     # History older than one archive generation is dropped —
-    # that is the bound, stated plainly.
+    # that is the bound, stated plainly. Round 16: rotation
+    # writes a __rotation__ anchor entry (archive head hash,
+    # entry count, tail hash) as the new log's first entry,
+    # so truncating the archive's head — previously
+    # unverifiable, verify_chain accepted the new head's prev
+    # as anchor — now fails verification. One generation +
+    # anchor was chosen over multi-generation archives: the
+    # file-set/size bound stays exact and the retained
+    # archive is fully verifiable; only generations already
+    # dropped remain unverifiable, as before.
     def __init__(self, path: str | Path,
                  max_bytes: int = 1_000_000):
         self.path = Path(path)
@@ -3950,12 +5028,40 @@ class AuditLog:
         with self._lock, self._os_lock():
             return self._record_locked(event, **fields)
 
+    def _archive_stats(self) -> dict | None:
+        entries = list(self._entries(self._archive_path))
+        if not entries or entries[0] is None \
+                or entries[-1] is None:
+            return None
+        head, tail = entries[0].get("hash"), entries[-1].get("hash")
+        if not isinstance(head, str) or not isinstance(tail, str):
+            return None
+        return {"archive_head": head,
+                "archive_count": len(entries),
+                "archive_tail": tail}
+
     def _record_locked(self, event: str, **fields) -> dict:
         # Callers must not forge chain fields or timestamps.
         for reserved in ("ts", "prev", "hash"):
             fields.pop(reserved, None)
         with self._lock:
-            self._maybe_rotate()
+            rotated = self._maybe_rotate()
+            # Anchor a fresh current log against its archive
+            # (round 16): after rotation, or when a crash left
+            # an empty/missing current beside an archive.
+            try:
+                current_size = self.path.stat().st_size
+            except OSError:
+                current_size = 0
+            if rotated or (current_size == 0
+                           and self._archive_path.exists()):
+                stats = self._archive_stats()
+                if stats is not None:
+                    self._append_locked("__rotation__", stats)
+            return self._append_locked(event, fields)
+
+    def _append_locked(self, event: str, fields: dict) -> dict:
+        with self._lock:
             # Re-read the tail under the lock (plus an OS file lock where
             # available) so two instances/processes cannot fork the chain
             # by both appending on the same prev.
@@ -3967,13 +5073,21 @@ class AuditLog:
             _system_ts = entry["ts"]
             entry = _clean(entry)
             # Round 11: a field key that *cleans* to a reserved name
-            # (fullwidth ｔｓ / ｅｖｅｎｔ) overwrote the real ts/event
+            # (fullwidth \uff54\uff53 / \uff45\uff56\uff45\uff4e\uff54) overwrote the real ts/event
             # during _clean's NFKC key normalization. Reassert the
             # system fields after cleaning; "hash" is set below and
             # "prev" was already protected by dict order, but pin
             # all of them explicitly.
             entry["ts"] = _system_ts
             entry["event"] = _clean(event)
+            if event == "__rotation__":
+                # System-generated anchor hashes/count: pin
+                # them like ts/prev (redact() would eat a
+                # 64-hex hash that looks secret-shaped).
+                for _k in ("archive_head", "archive_count",
+                           "archive_tail"):
+                    if _k in fields:
+                        entry[_k] = fields[_k]
             entry["prev"] = self._prev
             entry["hash"] = hashlib.sha256(
                 json.dumps(entry, sort_keys=True).encode()).hexdigest()
@@ -4001,21 +5115,22 @@ class AuditLog:
             self._prev = entry["hash"]
             return entry
 
-    def _maybe_rotate(self) -> None:
+    def _maybe_rotate(self) -> bool:
         try:
             if self.path.stat().st_size < self.max_bytes:
-                return
+                return False
         except OSError:
-            return
+            return False
         try:
             os.replace(self.path, self._archive_path)
         except OSError:
-            return  # another instance rotated first; append on
+            return False  # another instance rotated first
         try:
             os.chmod(self._archive_path, 0o600)
         except OSError:
             pass
         self._prev = self._last_hash()
+        return True
 
     def verify_chain(self) -> bool:
         entries = []
@@ -4025,14 +5140,29 @@ class AuditLog:
             if not archive or archive[0] is None:
                 return False  # rotated log with a gutted archive
             entries.extend(archive)
-        entries.extend(self._entries())
-        # With an archive present, its first entry's prev is the
-        # anchor: generations older than the archive were
-        # dropped by rotation, so that one link is unverifiable
-        # (head-truncation of the archive itself is the residual).
-        # Every later link, archive-internal and archive->current
-        # included, must chain exactly. Without an archive the
-        # chain must start at genesis.
+        current = list(self._entries())
+        entries.extend(current)
+        # Round 16: a __rotation__ anchor at the head of the
+        # current log pins the archive's head hash, count and
+        # tail hash; head-truncating the archive now fails.
+        # Legacy logs without an anchor keep the old rule
+        # (archive head prev accepted, that one link
+        # unverifiable).
+        if archive and current and isinstance(current[0], dict) \
+                and current[0].get("event") == "__rotation__":
+            anchor = current[0]
+            if anchor.get("archive_count") != len(archive) \
+                    or anchor.get("archive_head") != \
+                    archive[0].get("hash") \
+                    or anchor.get("archive_tail") != \
+                    archive[-1].get("hash"):
+                return False
+        # With an archive present, its first entry's prev is
+        # the link to generations dropped by rotation; that
+        # one link remains unverifiable. Every later link,
+        # archive-internal and archive->current included, must
+        # chain exactly. Without an archive the chain must
+        # start at genesis.
         prev = archive[0].get("prev") if archive else "genesis"
         if not isinstance(prev, str):
             return False

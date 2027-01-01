@@ -154,3 +154,19 @@ all-blob-charset, XOR past 262144 bytes, XOR of a
 token-shaped body whose ciphertext is itself token-shaped
 ASCII, and grouped XOR pure bodies. This does not claim
 the project is vulnerability-free.
+
+Round-16 hardening (202 tests, 2027-01-01) is redeployed —
+the live demo runs round-16 (acceptance 11/11: box-connector,
+9 hints, no safe_text, send_email refused, chain_valid=true).
+Fixes: Mock search distinct raw-only flood (definite-span cheap
+rejection + raised bounds + concurrent-mutation snapshot), audit
+rotation anchor (archive head-truncation now fails verification),
+long/all-blob-charset wide tokens, long/token-shaped/grouped XOR,
+compressed streams (zlib/gzip/bz2/lzma, bounded output),
+repeating-key XOR (column derivation on long prose), Z85/Base45/
+Base62, braille, NATO spelling, filler interleaving and
+keyboard-shift phrases, with benign controls. Local suite: 202
+tests, all passing. Residuals: bare unmarked split with no join
+operator or markers, repeating-key XOR with a key nearly as long
+as a short plaintext, and the round-15 caps beyond their raised
+bounds. This does not claim the project is vulnerability-free.
